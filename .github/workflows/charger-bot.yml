@@ -1,0 +1,87 @@
+# Runs chargebot every 5 minutes. Setup: README.md
+name: Charger bot
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = send a setup report to your phone · test = send a test notification · run = one normal check"
+        type: choice
+        options: [check, test, run]
+        default: check
+
+permissions:
+  contents: read
+  actions: write # lets the job delete its previous state snapshot
+
+concurrency:
+  group: charger-bot
+  cancel-in-progress: false
+
+jobs:
+  check-charger:
+    # Free, unlimited Actions minutes need a public repo; skip while private so
+    # nothing eats into the private-repo allowance. Delete this line to run privately.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MODE: ${{ inputs.mode || 'run' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore state
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .chargebot-state
+          key: chargebot-state-${{ github.run_id }}
+          restore-keys: chargebot-state-
+
+      - name: Check the charger
+        env:
+          # Secrets (Settings → Secrets and variables → Actions → Secrets)
+          CHARGER_NAME: ${{ secrets.CHARGER_NAME }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_FROM: ${{ secrets.TWILIO_FROM }}
+          SMS_TO: ${{ secrets.SMS_TO }}
+          CHARGELAB_LOGIN: ${{ secrets.CHARGELAB_LOGIN }}
+          # Optional settings (Settings → Secrets and variables → Actions → Variables)
+          AUTO_STOP: ${{ vars.AUTO_STOP }}
+          QUIET_HOURS: ${{ vars.QUIET_HOURS }}
+          REMIND_BEFORE: ${{ vars.REMIND_BEFORE }}
+          NAG_EVERY: ${{ vars.NAG_EVERY }}
+          SMS_EVERY: ${{ vars.SMS_EVERY }}
+          SMS_FROM_MINUTES_BEFORE: ${{ vars.SMS_FROM_MINUTES_BEFORE }}
+          BEDTIME_LEAD: ${{ vars.BEDTIME_LEAD }}
+          WINDOW_MINUTES: ${{ vars.WINDOW_MINUTES }}
+          OVER_RATE: ${{ vars.OVER_RATE }}
+          CHARGER_PORT: ${{ vars.CHARGER_PORT }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+          DEBUG: ${{ vars.DEBUG }}
+        run: |
+          mkdir -p .chargebot-state
+          python3 chargebot.py "$MODE" --state .chargebot-state/state.json
+
+      - name: Save state
+        if: always() && env.MODE == 'run'
+        uses: actions/cache/save@v4
+        with:
+          path: .chargebot-state
+          key: chargebot-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Drop the previous state snapshot
+        if: always() && env.MODE == 'run' && steps.restore.outputs.cache-matched-key != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+          REPO: ${{ github.repository }}
+        run: gh api -X DELETE "repos/$REPO/actions/caches?key=$OLD_KEY" > /dev/null || true

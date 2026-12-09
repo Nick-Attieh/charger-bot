@@ -1,0 +1,7 @@
+# local settings and state
+my.env
+*.env
+!config.example.env
+.chargebot-state.json
+.chargebot-state.json.tmp
+__pycache__/
