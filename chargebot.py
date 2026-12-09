@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import time as _time
 import urllib.error
@@ -865,28 +868,125 @@ def parse_login(value: str) -> tuple[str, str | None]:
     return value, None
 
 
-class CognitoAuth:
-    """Turns the long-lived charge.id refresh token into a short-lived access token."""
+class TokenVault:
+    """Encrypts login tokens before they go into the state file.
 
-    def __init__(self, http: Http, login: str, client_id: str, region: str):
-        self.http, self.client_id, self.region = http, client_id, region
-        self.refresh_token, self.device_key = parse_login(login)
+    On GitHub Actions the state lives in the Actions cache of a public repo, so
+    tokens are sealed with a key derived from the CHARGELAB_LOGIN secret: a
+    workflow without access to that secret can't read them. Stdlib only:
+    HMAC-SHA256 in counter mode for the keystream, plus an HMAC tag."""
+
+    def __init__(self, secret: str):
+        root = hmac.new(b"chargebot-vault-v1", secret.encode(), hashlib.sha256).digest()
+        self._enc = hmac.new(root, b"enc", hashlib.sha256).digest()
+        self._mac = hmac.new(root, b"mac", hashlib.sha256).digest()
+        self.fingerprint = hmac.new(root, b"fingerprint", hashlib.sha256).hexdigest()[:16]
+
+    def _stream(self, nonce: bytes, length: int) -> bytes:
+        out = bytearray()
+        counter = 0
+        while len(out) < length:
+            out += hmac.new(self._enc, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
+            counter += 1
+        return bytes(out[:length])
+
+    def seal(self, plaintext: str) -> str:
+        data = plaintext.encode()
+        nonce = secrets.token_bytes(16)
+        body = bytes(a ^ b for a, b in zip(data, self._stream(nonce, len(data))))
+        tag = hmac.new(self._mac, nonce + body, hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(nonce + body + tag).decode()
+
+    def open(self, sealed: str) -> str | None:
+        try:
+            raw = base64.urlsafe_b64decode(sealed.encode())
+        except (ValueError, TypeError):
+            return None
+        if len(raw) < 48:
+            return None
+        nonce, body, tag = raw[:16], raw[16:-32], raw[-32:]
+        if not hmac.compare_digest(tag, hmac.new(self._mac, nonce + body, hashlib.sha256).digest()):
+            return None
+        return bytes(a ^ b for a, b in zip(body, self._stream(nonce, len(body)))).decode()
+
+
+class CognitoAuth:
+    """Turns the long-lived charge.id refresh token into a short-lived access token.
+
+    charge.id signs in with emailed codes (no password), so a refresh token copied
+    from the browser is the only way in. The bot reuses each access token until it
+    nears expiry (about an hour). If charge.id rotates refresh tokens, the
+    replacement is saved, encrypted, in `store` (part of the state file)."""
+
+    def __init__(self, http: Http, login: str, client_id: str, region: str, store: dict | None = None,
+                 clock=_time.time):
+        self.http, self.client_id, self.region, self.clock = http, client_id, region, clock
+        self.secret_refresh_token, self.device_key = parse_login(login)
+        self.vault = TokenVault(login.strip())
+        self.store = store if store is not None else {}
+        if self.store.get("fp") != self.vault.fingerprint:  # new or changed CHARGELAB_LOGIN
+            self.store.clear()
+            self.store["fp"] = self.vault.fingerprint
         self._token: str | None = None
 
     def access_token(self) -> str:
         if self._token:
             return self._token
-        params = {"REFRESH_TOKEN": self.refresh_token}
+        cached = self.store.get("access")
+        if cached and self.store.get("access_expires", 0) - self.clock() > 120:
+            token = self.vault.open(cached)
+            if token:
+                self._token = token
+                return token
+        rotated = self.vault.open(self.store["refresh"]) if self.store.get("refresh") else None
+        candidates = [t for t in (rotated, self.secret_refresh_token) if t]
+        last_error: AuthError | None = None
+        for refresh_token in dict.fromkeys(candidates):  # newest first, no duplicates
+            try:
+                result = self._refresh(refresh_token)
+            except AuthError as err:
+                last_error = err
+                continue
+            access = result.get("AccessToken")
+            if not access:
+                last_error = AuthError("login refresh returned no access token")
+                continue
+            self.store["access"] = self.vault.seal(access)
+            self.store["access_expires"] = self.clock() + float(result.get("ExpiresIn") or 3600)
+            new_refresh = result.get("RefreshToken")
+            if new_refresh and new_refresh != refresh_token:
+                self.store["refresh"] = self.vault.seal(new_refresh)
+            elif refresh_token is not rotated:
+                self.store.pop("refresh", None)
+            self._token = access
+            return access
+        self.store.pop("access", None)
+        raise last_error or AuthError("no refresh token")
+
+    def _refresh(self, refresh_token: str) -> dict:
+        """GetTokensFromRefreshToken (what charge.id's own site uses; returns a new refresh
+        token when rotation is on), falling back to the older InitiateAuth flow."""
+        body = {"ClientId": self.client_id, "RefreshToken": refresh_token}
+        if self.device_key:
+            body["DeviceKey"] = self.device_key
+        try:
+            return self._call("GetTokensFromRefreshToken", body)
+        except AuthError as err:
+            if not str(err).startswith(("UnknownOperation", "InvalidAction", "UnsupportedOperation")):
+                raise
+        params = {"REFRESH_TOKEN": refresh_token}
         if self.device_key:
             params["DEVICE_KEY"] = self.device_key
-        body = json.dumps({"AuthFlow": "REFRESH_TOKEN_AUTH", "ClientId": self.client_id, "AuthParameters": params})
+        return self._call("InitiateAuth", {"AuthFlow": "REFRESH_TOKEN_AUTH", "ClientId": self.client_id, "AuthParameters": params})
+
+    def _call(self, action: str, body: dict) -> dict:
         headers = {
             "Content-Type": "application/x-amz-json-1.1",
-            "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
+            "X-Amz-Target": f"AWSCognitoIdentityProviderService.{action}",
         }
         url = f"https://cognito-idp.{self.region}.amazonaws.com/"
         try:
-            status, data = self.http.request("POST", url, headers, body.encode(), label="login refresh")
+            status, data = self.http.request("POST", url, headers, json.dumps(body).encode(), label="login refresh")
         except ApiError as err:
             raise AuthError(str(err)) from None
         try:
@@ -896,11 +996,7 @@ class CognitoAuth:
         if status != 200:
             kind = str(parsed.get("__type", "")).split("#")[-1]
             raise AuthError(f"{kind or 'HTTP ' + str(status)}: {parsed.get('message', '')}".strip(": "))
-        token = (parsed.get("AuthenticationResult") or {}).get("AccessToken")
-        if not token:
-            raise AuthError("login refresh returned no access token")
-        self._token = token
-        return token
+        return parsed.get("AuthenticationResult") or {}
 
 
 class Notifier:
@@ -1098,7 +1194,8 @@ def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: dateti
     token = None
     if cfg.chargelab_login:
         try:
-            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region).access_token()
+            auth_store = state.setdefault("auth", {})
+            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, auth_store).access_token()
             session = find_my_session(cl, token, charger, port, state)
             state.pop("auth_warned_at", None)
         except AuthError as err:
@@ -1127,7 +1224,7 @@ def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: dateti
     return 0
 
 
-def run_check(cfg: Config, http: Http | None = None) -> int:
+def run_check(cfg: Config, http: Http | None = None, state_path: str | None = None) -> int:
     """Setup report. Goes to your phone when notifications are set up, so nothing personal
     lands in public CI logs."""
     log = make_logger(cfg)
@@ -1161,7 +1258,10 @@ def run_check(cfg: Config, http: Http | None = None) -> int:
 
     if cfg.chargelab_login:
         try:
-            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region).access_token()
+            state = load_state(state_path) if state_path else {}
+            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, state.setdefault("auth", {})).access_token()
+            if state_path:
+                save_state(state_path, state)
             found = find_my_session(cl, token, charger, port, {}) if charger else None
             lines.append(
                 "✅ charge.id login works"
@@ -1239,7 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "check":
-        return run_check(cfg)
+        return run_check(cfg, state_path=args.state)
     if args.command == "test":
         return run_test(cfg)
     if args.command == "loop":

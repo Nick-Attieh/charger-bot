@@ -465,9 +465,13 @@ class RunTickTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             cb.run_tick(cfg, self.state, http=http, now=local(17, 30))
             cb.run_tick(cfg, self.state, http=http, now=local(17, 45))
-        auth = next(c for c in http.calls if "cognito" in c["url"])
-        self.assertEqual(auth["headers"]["X-Amz-Target"], "AWSCognitoIdentityProviderService.InitiateAuth")
-        self.assertEqual(json.loads(auth["body"])["AuthParameters"], {"REFRESH_TOKEN": "R", "DEVICE_KEY": "D"})
+        auths = [c for c in http.calls if "cognito" in c["url"]]
+        self.assertEqual(len(auths), 1)  # the access token is reused on the second check
+        self.assertEqual(auths[0]["headers"]["X-Amz-Target"], "AWSCognitoIdentityProviderService.GetTokensFromRefreshToken")
+        self.assertEqual(json.loads(auths[0]["body"]), {"ClientId": cb.DEFAULT_COGNITO_CLIENT_ID, "RefreshToken": "R", "DeviceKey": "D"})
+        with open(self.state, encoding="utf-8") as fh:
+            raw_state = fh.read()
+        self.assertNotIn("ACCESS", raw_state)  # tokens are stored encrypted
         listing = next(c for c in http.calls if "/core/v1/sessions?" in c["url"])
         self.assertEqual(listing["headers"]["Authorization"], "Bearer ACCESS")
         self.assertIn("filter_eq%5Bstatus%5D=CHARGING", listing["url"])
@@ -519,6 +523,90 @@ class RunTickTests(unittest.TestCase):
         self.assertTrue(call["url"].endswith("/Accounts/AC123/Messages.json"))
         self.assertTrue(call["headers"]["Authorization"].startswith("Basic "))
         self.assertIn(b"Body=Unplug+now%0ACosts+%243.00%2Fhr.", call["body"])
+
+
+class CognitoFake:
+    """Answers Cognito calls by X-Amz-Target. `valid` holds refresh tokens that still work."""
+
+    def __init__(self, valid, rotate=False, initiate_only=False):
+        self.valid, self.rotate, self.initiate_only = set(valid), rotate, initiate_only
+        self.calls = []
+        self.counter = 0
+
+    def request(self, method, url, headers=None, body=None, label="request"):
+        action = headers["X-Amz-Target"].split(".")[-1]
+        data = json.loads(body)
+        token = data.get("RefreshToken") or data.get("AuthParameters", {}).get("REFRESH_TOKEN")
+        self.calls.append((action, token))
+        if action == "GetTokensFromRefreshToken" and self.initiate_only:
+            return 400, json.dumps({"__type": "UnknownOperationException", "message": ""}).encode()
+        if token not in self.valid:
+            return 400, json.dumps({"__type": "NotAuthorizedException", "message": "Invalid Refresh Token"}).encode()
+        self.counter += 1
+        result = {"AccessToken": f"ACCESS{self.counter}", "ExpiresIn": 3600}
+        if self.rotate and action == "GetTokensFromRefreshToken":
+            new_token = f"R{self.counter + 1}"
+            self.valid.discard(token)
+            self.valid.add(new_token)
+            result["RefreshToken"] = new_token
+        return 200, json.dumps({"AuthenticationResult": result}).encode()
+
+
+class LoginTests(unittest.TestCase):
+    def auth(self, http, login="R1", store=None, now=1000.0):
+        clock = lambda: now  # noqa: E731
+        return cb.CognitoAuth(http, login, "client", "us-east-1", store, clock=clock)
+
+    def test_vault_round_trip_and_tamper_detection(self):
+        vault = cb.TokenVault("secret-a")
+        sealed = vault.seal("hello token")
+        self.assertNotIn("hello", sealed)
+        self.assertEqual(vault.open(sealed), "hello token")
+        self.assertIsNone(cb.TokenVault("secret-b").open(sealed))  # wrong key
+        tampered = sealed[:-6] + ("A" if sealed[-6] != "A" else "B") + sealed[-5:]
+        self.assertIsNone(vault.open(tampered))
+        self.assertIsNone(vault.open("not base64!"))
+
+    def test_access_token_is_reused_until_near_expiry(self):
+        http, store = CognitoFake({"R1"}), {}
+        self.assertEqual(self.auth(http, store=store, now=1000).access_token(), "ACCESS1")
+        self.assertEqual(self.auth(http, store=store, now=1000 + 3000).access_token(), "ACCESS1")
+        self.assertEqual(self.auth(http, store=store, now=1000 + 3500).access_token(), "ACCESS2")
+        self.assertEqual(len(http.calls), 2)
+
+    def test_rotated_refresh_tokens_are_saved_and_used(self):
+        http, store = CognitoFake({"R1"}, rotate=True), {}
+        self.auth(http, store=store, now=0).access_token()
+        self.assertNotIn("R2", json.dumps(store))  # sealed, not plain text
+        # An hour later the original R1 is dead; the saved R2 must be used.
+        self.assertEqual(self.auth(http, store=store, now=4000).access_token(), "ACCESS2")
+        self.assertEqual(http.calls[-1], ("GetTokensFromRefreshToken", "R2"))
+        self.assertEqual(self.auth(http, store=store, now=8000).access_token(), "ACCESS3")
+        self.assertEqual(http.calls[-1], ("GetTokensFromRefreshToken", "R3"))
+
+    def test_falls_back_to_initiate_auth(self):
+        http = CognitoFake({"R1"}, initiate_only=True)
+        self.assertEqual(self.auth(http).access_token(), "ACCESS1")
+        self.assertEqual([a for a, _ in http.calls], ["GetTokensFromRefreshToken", "InitiateAuth"])
+
+    def test_stale_saved_token_falls_back_to_the_secret(self):
+        http, store = CognitoFake({"R1"}), {}
+        auth = self.auth(http, store=store)
+        store["refresh"] = auth.vault.seal("OLD")
+        self.assertEqual(auth.access_token(), "ACCESS1")
+        self.assertEqual([t for _, t in http.calls], ["OLD", "R1"])
+        self.assertNotIn("refresh", store)
+
+    def test_new_secret_resets_saved_tokens(self):
+        http, store = CognitoFake({"R1", "NEW"}, rotate=False), {}
+        self.auth(http, login="R1", store=store, now=0).access_token()
+        self.auth(http, login="NEW", store=store, now=10).access_token()
+        self.assertEqual(http.calls[-1], ("GetTokensFromRefreshToken", "NEW"))
+
+    def test_expired_login_raises(self):
+        with self.assertRaises(cb.AuthError) as ctx:
+            self.auth(CognitoFake(set())).access_token()
+        self.assertIn("NotAuthorizedException", str(ctx.exception))
 
 
 class CliTests(unittest.TestCase):

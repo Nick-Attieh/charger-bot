@@ -65,19 +65,19 @@ Texts go out for the 15-minute warning, the switch itself, the bedtime warning, 
 
 The charger's status is public, but your session details aren't, so this part needs your login. chargebot stores a long-lived login token, not your password.
 
-1. On a computer, log in at [charge.id](https://charge.id).
+1. On a computer, log in at [charge.id](https://charge.id). It emails you a sign-in code; there's no password.
 2. Make a bookmark and paste this as its URL:
 
    ```
-   javascript:(()=>{const k=Object.keys(localStorage).find(k=>k.startsWith('CognitoIdentityServiceProvider.')&&k.endsWith('.refreshToken'));if(!k){alert('No charge.id login found. Log in on charge.id in this tab first.');return}const b=k.slice(0,-13);const v=JSON.stringify({refresh_token:localStorage.getItem(k),device_key:localStorage.getItem(b+'.deviceKey')||undefined});(navigator.clipboard?navigator.clipboard.writeText(v):Promise.reject()).then(()=>alert('Copied. Paste it into the CHARGELAB_LOGIN secret.'),()=>prompt('Copy this into the CHARGELAB_LOGIN secret:',v))})()
+   javascript:(()=>{const a={};document.cookie.split('; ').forEach(c=>{const i=c.indexOf('=');if(i>0){try{a[decodeURIComponent(c.slice(0,i))]=decodeURIComponent(c.slice(i+1))}catch(e){}}});try{Object.keys(localStorage).forEach(k=>{if(!(k in a))a[k]=localStorage.getItem(k)})}catch(e){}const k=Object.keys(a).find(k=>k.startsWith('CognitoIdentityServiceProvider.')&&k.endsWith('.refreshToken'));if(!k){alert('No charge.id login found. Log in on charge.id in this tab first.');return}const b=k.slice(0,-13);const v=JSON.stringify({refresh_token:a[k],device_key:a[b+'.deviceKey']||undefined});(navigator.clipboard?navigator.clipboard.writeText(v):Promise.reject()).then(()=>alert('Copied. Paste it into the CHARGELAB_LOGIN secret, then close this tab (do not log out).'),()=>prompt('Copy this into the CHARGELAB_LOGIN secret:',v))})()
    ```
 
-3. With the charge.id tab open, click the bookmark. It copies your login.
+3. With the charge.id tab open, click the bookmark. It copies your login. Then **close the tab without logging out**: logging out cancels the copied login.
 4. Paste it into a new secret named `CHARGELAB_LOGIN`.
 5. To let the bot stop sessions for you, add a **variable** (Variables tab, not Secrets) named `AUTO_STOP` with the value `true`.
 6. Run the workflow with **check**. The report says whether the login works.
 
-The login gives access to your charge.id account, so keep it in Secrets only. If it ever stops working, the bot tells you and falls back to basic reminders. Repeat steps 1–4 to refresh it.
+The login gives access to your charge.id account, so keep it in Secrets only. The bot reuses it for about an hour at a time, and if charge.id swaps in a new token, the bot saves that one encrypted with a key only your secret can unlock. If the login ever stops working (for example after you log out of charge.id), the bot tells you and falls back to basic reminders. Repeat steps 1–4 to refresh it.
 
 **How auto-stop decides:** it only stops a session when the car has drawn no power for 10 minutes and the free window closes within 5 minutes, or has already closed. While the car is still charging, the hourly rate is buying real energy, so it leaves it alone.
 
@@ -121,7 +121,7 @@ It needs only Python 3.10+, with no packages to install.
 ## Development
 
 ```bash
-python3 -m unittest -v      # 32 tests, no network needed
+python3 -m unittest -v      # 39 tests, no network needed
 ```
 
 `chargebot.py` is one file: config, pricing parser, a pure decision engine (`Engine.tick`) that's easy to test, and thin network clients for ChargeLab, ntfy, Twilio and the login refresh.
