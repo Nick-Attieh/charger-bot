@@ -14,7 +14,7 @@ chargebot watches the charger and reminds me before that happens.
 | When | You get |
 |---|---|
 | You plug in | 🔌 "Unplug by 5:49 PM" (plus the overnight cost if that falls after bedtime) |
-| Before bed, if the window ends overnight | 🌙 "Unplug before bed" (~$15 by 7 AM if left in) |
+| Before bed, if the window ends overnight | 🌙 "Unplug before bed" (~$15 by 8 AM if left in) |
 | 1 hour, 30 min and 15 min before the switch | ⏰ "15m left to unplug" |
 | At the switch | ⚠️ "Unplug now" |
 | Every 10 min after that | 💸 "40m over · ~$2.00" |

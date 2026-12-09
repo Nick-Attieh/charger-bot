@@ -61,12 +61,12 @@ class ConfigError(Exception):
 class ApiError(Exception):
     def __init__(self, label: str, status: int | None, detail: str = ""):
         self.label, self.status, self.detail = label, status, detail
-        bits = [label, "failed"]
+        text = f"{label} failed"
         if status is not None:
-            bits.append(f"(HTTP {status})")
+            text += f" (HTTP {status})"
         if detail:
-            bits.append(f": {detail}")
-        super().__init__(" ".join(bits))
+            text += f": {detail}"
+        super().__init__(text)
 
 
 class AuthError(Exception):
