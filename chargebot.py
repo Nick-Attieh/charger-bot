@@ -9,8 +9,8 @@ charging or not". The charger never tells you when that switch is coming.
 chargebot watches your charger and:
   * tells you the moment you plug in when you need to unplug by
   * warns you before bed if the free window ends overnight
-  * reminds you 30 and 10 minutes before the switch, then nags (push + SMS)
-    with a running cost until you unplug
+  * reminds you 1 hour, 30 and 15 minutes before the switch, then nags every
+    10 minutes (push + SMS) with a running cost until you unplug
   * with your charge.id login (optional): uses exact session times, tells you
     when charging is done, reports real costs, and can stop the session for
     you (auto-stop), checking afterwards that billing actually stopped
@@ -200,10 +200,10 @@ class Config:
     sms_to: str | None = None
     chargelab_login: str | None = None
     auto_stop: bool = False
-    remind_before: tuple[int, ...] = (30, 10)
-    nag_every: int = 15
+    remind_before: tuple[int, ...] = (60, 30, 15)
+    nag_every: int = 10
     sms_every: int = 30
-    sms_from_minutes_before: int = 10
+    sms_from_minutes_before: int = 15
     quiet_hours: tuple[time, time] | None = (time(23, 0), time(7, 0))
     bedtime_lead: int = 15
     window_minutes: float | None = None
@@ -231,10 +231,10 @@ class Config:
             sms_to=_env("SMS_TO"),
             chargelab_login=_env("CHARGELAB_LOGIN"),
             auto_stop=_env_bool("AUTO_STOP"),
-            remind_before=parse_minutes_list(_env("REMIND_BEFORE"), (30, 10)),
-            nag_every=max(5, _env_int("NAG_EVERY", 15)),
+            remind_before=parse_minutes_list(_env("REMIND_BEFORE"), (60, 30, 15)),
+            nag_every=max(5, _env_int("NAG_EVERY", 10)),
             sms_every=max(5, _env_int("SMS_EVERY", 30)),
-            sms_from_minutes_before=_env_int("SMS_FROM_MINUTES_BEFORE", 10),
+            sms_from_minutes_before=_env_int("SMS_FROM_MINUTES_BEFORE", 15),
             quiet_hours=parse_quiet_hours(_env("QUIET_HOURS")),
             bedtime_lead=_env_int("BEDTIME_LEAD", 15),
             window_minutes=_env_float("WINDOW_MINUTES"),

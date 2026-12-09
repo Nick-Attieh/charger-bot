@@ -15,9 +15,9 @@ chargebot watches the charger and reminds me before that happens.
 |---|---|
 | You plug in | 🔌 "Plugged in: unplug by 5:49 PM" (with a warning if that falls overnight) |
 | Before bed, if the window ends overnight | 🌙 "Unplug before bed: it'll be about $15 by 7:00 AM" |
-| 30 and 10 min before the switch | ⏰ "10m left to unplug" |
+| 1 hour, 30 min and 15 min before the switch | ⏰ "15m left to unplug" |
 | At the switch | ⚠️ "Unplug now: $3.00/hr has started" |
-| Every 15 min after that | 💸 "Still plugged in: 45m over (≈ $2.25 extra so far)" |
+| Every 10 min after that | 💸 "Still plugged in: 40m over (≈ $2.00 extra so far)" |
 | You unplug | 🔓 A short summary: time, energy, cost, any fees |
 
 It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. Nothing pings you during quiet hours (11 PM–7 AM by default), except silently.
@@ -59,7 +59,7 @@ That's it. It checks every 5 minutes from now on.
 1. Create a [Twilio](https://www.twilio.com) account and buy a phone number (about US$1.15/month, plus about a cent per text).
 2. Add these secrets: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` (your Twilio number, e.g. `+15195550100`) and `SMS_TO` (your cell).
 
-Texts go out for the 10-minute warning, the switch itself, the bedtime warning, and every 30 minutes while you're paying for nothing. Quiet hours still apply.
+Texts go out for the 15-minute warning, the switch itself, the bedtime warning, and every 30 minutes while you're paying for nothing. Quiet hours still apply.
 
 ## Optional: charge.id login (exact times, "charging done", auto-stop)
 
@@ -88,10 +88,10 @@ Put these under **Settings → Secrets and variables → Actions → Variables**
 | Variable | Default | What it does |
 |---|---|---|
 | `QUIET_HOURS` | `23:00-07:00` | No sounds or texts in this window (`off` to disable) |
-| `REMIND_BEFORE` | `30,10` | Minutes before the switch to remind you |
-| `NAG_EVERY` | `15` | Minutes between "still plugged in" reminders |
+| `REMIND_BEFORE` | `60,30,15` | Minutes before the switch to remind you |
+| `NAG_EVERY` | `10` | Minutes between "still plugged in" reminders |
 | `SMS_EVERY` | `30` | Minimum minutes between "still plugged in" texts |
-| `SMS_FROM_MINUTES_BEFORE` | `10` | Texts start this many minutes before the switch |
+| `SMS_FROM_MINUTES_BEFORE` | `15` | Texts start this many minutes before the switch |
 | `BEDTIME_LEAD` | `15` | Minutes before quiet hours to send the bedtime warning |
 | `AUTO_STOP` | `false` | Stop the session for you (needs `CHARGELAB_LOGIN`) |
 | `WINDOW_MINUTES` / `OVER_RATE` | from the charger | Override the pricing rule if the charger doesn't publish it |
@@ -121,7 +121,7 @@ It needs only Python 3.10+, with no packages to install.
 ## Development
 
 ```bash
-python3 -m unittest -v      # 31 tests, no network needed
+python3 -m unittest -v      # 32 tests, no network needed
 ```
 
 `chargebot.py` is one file: config, pricing parser, a pure decision engine (`Engine.tick`) that's easy to test, and thin network clients for ChargeLab, ntfy, Twilio and the login refresh.

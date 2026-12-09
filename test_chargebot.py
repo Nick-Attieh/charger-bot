@@ -62,6 +62,8 @@ def session_json(start_local, energy=0.0, cost=0.0, status="CHARGING", stop=Fals
 
 
 def make_engine(**overrides):
+    # Pin the cadence these timelines were written for; DefaultScheduleTests covers the defaults.
+    overrides = {"remind_before": (30, 10), "nag_every": 15, "sms_from_minutes_before": 10, **overrides}
     cfg = cb.Config(charger_name="ABC-12", **overrides)
     pricing = cb.parse_pricing(CHARGER, cfg)
     state = {"version": 1, "session": None, "last_seen_available": None}
@@ -214,6 +216,32 @@ class BasicModeTests(unittest.TestCase):
         engine = make_engine()
         self.assertEqual(engine.tick(local(12, 0), "OFFLINE", None), [])
         self.assertIsNone(engine.state["session"])
+
+
+class DefaultScheduleTests(unittest.TestCase):
+    def test_defaults_are_1h_30m_15m_then_every_10(self):
+        with mock.patch.dict(os.environ, {"CHARGER_NAME": "ABC-12"}, clear=True):
+            cfg = cb.Config.from_env()
+        self.assertEqual((cfg.remind_before, cfg.nag_every, cfg.sms_from_minutes_before), ((60, 30, 15), 10, 15))
+        cfg.quiet_hours = None
+        cfg.twilio_sid, cfg.twilio_token, cfg.twilio_from, cfg.sms_to = "AC1", "t", "+1", "+2"
+        engine = cb.Engine(cfg, {"version": 1, "session": None}, cb.parse_pricing(CHARGER, cfg), TZ, "https://charge.id/abc-12")
+        port = lambda t: "SESSION" if local(12, 50) <= t < local(18, 20) else "AVAILABLE"
+        events = run_timeline(engine, local(12, 0), local(18, 20), port)
+        self.assertEqual(
+            [(w, n.kind, n.sms) for w, n in events],
+            [
+                ("12:50", "start", False),  # deadline ~17:45
+                ("16:45", "before-60", False),
+                ("17:15", "before-30", False),
+                ("17:30", "before-15", True),
+                ("17:45", "deadline", True),
+                ("17:55", "over", False),  # nags every 10 min; texts at most every 30
+                ("18:05", "over", False),
+                ("18:15", "over", True),
+                ("18:20", "summary", False),
+            ],
+        )
 
 
 class QuietHoursTests(unittest.TestCase):
