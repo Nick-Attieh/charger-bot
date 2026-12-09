@@ -168,13 +168,13 @@ def _env_float(name: str) -> float | None:
 
 def parse_quiet_hours(value: str | None) -> tuple[time, time] | None:
     if value is None:
-        value = "23:00-07:00"
+        value = "00:00-08:00"
     compact = value.replace(" ", "").lower()
     if compact in {"off", "none", "no", "false", "0", ""}:
         return None
     m = re.match(r"^(\d{1,2})(?::(\d{2}))?-(\d{1,2})(?::(\d{2}))?$", compact)
     if not m:
-        raise ConfigError(f"QUIET_HOURS should look like 23:00-07:00 or off (got {value!r})")
+        raise ConfigError(f"QUIET_HOURS should look like 00:00-08:00 or off (got {value!r})")
     h1, m1, h2, m2 = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
     if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
         raise ConfigError(f"QUIET_HOURS has an impossible time (got {value!r})")
@@ -209,7 +209,7 @@ class Config:
     nag_every: int = 10
     sms_every: int = 30
     sms_from_minutes_before: int = 15
-    quiet_hours: tuple[time, time] | None = (time(23, 0), time(7, 0))
+    quiet_hours: tuple[time, time] | None = (time(0, 0), time(8, 0))
     bedtime_lead: int = 15
     window_minutes: float | None = None
     over_rate: float | None = None

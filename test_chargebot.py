@@ -115,7 +115,7 @@ class ParsingTests(unittest.TestCase):
         self.assertIsNone(cb.parse_pricing(charger, cb.Config()).window_s)
 
     def test_quiet_hours(self):
-        self.assertEqual(cb.parse_quiet_hours(None), (time(23), time(7)))
+        self.assertEqual(cb.parse_quiet_hours(None), (time(0), time(8)))
         self.assertEqual(cb.parse_quiet_hours("22:30 - 6:45"), (time(22, 30), time(6, 45)))
         self.assertIsNone(cb.parse_quiet_hours("off"))
         with self.assertRaises(cb.ConfigError):
@@ -246,8 +246,19 @@ class DefaultScheduleTests(unittest.TestCase):
 
 
 class QuietHoursTests(unittest.TestCase):
+    def test_default_midnight_to_8am(self):
+        engine = make_engine(quiet_hours=cb.Config().quiet_hours)
+        port = lambda t: "SESSION" if t >= local(21, 0) else "AVAILABLE"
+        events = run_timeline(engine, local(20, 50), local(8, 30, day=9), port)
+        notes = dict(events)
+        self.assertEqual(notes["21:00"].message, "Then $3/hr. That's after 12 AM: ~$18.25 by 8 AM if left in.")  # 1:55-8 AM
+        self.assertEqual(notes["23:45"].kind, "bedtime")
+        self.assertEqual(notes["01:25"].priority, 2)  # silent after midnight
+        self.assertEqual(notes["08:00"].kind, "over")  # first loud nag at 8 AM
+        self.assertEqual(notes["08:00"].priority, 5)
+
     def test_overnight_window(self):
-        engine = make_engine()  # quiet 23:00-07:00
+        engine = make_engine(quiet_hours=(time(23), time(7)))
         port = lambda t: "SESSION" if t >= local(21, 0) else "AVAILABLE"
         events = run_timeline(engine, local(20, 50), local(7, 30, day=9), port)
         self.assertEqual(

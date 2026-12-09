@@ -20,7 +20,7 @@ chargebot watches the charger and reminds me before that happens.
 | Every 10 min after that | 💸 "40m over · ~$2.00" |
 | You unplug | 🔓 "Session ended · no fees", with time, energy and cost |
 
-It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. Nothing pings you during quiet hours (11 PM–7 AM by default), except silently.
+It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. Nothing pings you during quiet hours (midnight–8 AM by default), except silently.
 
 **Optional extras:**
 - **SMS** through Twilio for the urgent reminders.
@@ -89,7 +89,7 @@ Put these under **Settings → Secrets and variables → Actions → Variables**
 
 | Variable | Default | What it does |
 |---|---|---|
-| `QUIET_HOURS` | `23:00-07:00` | No sounds or texts in this window (`off` to disable) |
+| `QUIET_HOURS` | `00:00-08:00` | No sounds or texts in this window (`off` to disable) |
 | `REMIND_BEFORE` | `60,30,15` | Minutes before the switch to remind you |
 | `NAG_EVERY` | `10` | Minutes between "still plugged in" reminders |
 | `SMS_EVERY` | `30` | Minimum minutes between "still plugged in" texts |
@@ -123,7 +123,7 @@ It needs only Python 3.10+, with no packages to install.
 ## Development
 
 ```bash
-python3 -m unittest -v      # 40 tests, no network needed
+python3 -m unittest -v      # 41 tests, no network needed
 ```
 
 `chargebot.py` is one file: config, pricing parser, a pure decision engine (`Engine.tick`) that's easy to test, and thin network clients for ChargeLab, ntfy, Twilio and the login refresh.
