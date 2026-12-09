@@ -17,10 +17,10 @@ chargebot watches the charger and reminds me before that happens.
 | Before bed, if the window ends overnight | 🌙 "Unplug before bed" (~$15 by 8 AM if left in) |
 | 1 hour, 30 min and 15 min before the switch | ⏰ "15m left to unplug" |
 | At the switch | ⚠️ "Unplug now" |
-| Every 10 min after that | 💸 "40m over · ~$2.00" |
+| Every 10 min after that (every 30 min after an hour, hourly after 6 h, none after a day) | 💸 "40m over · ~$2.00" |
 | You unplug | 🔓 "Session ended · no fees", with time, energy and cost |
 
-It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. During quiet hours (midnight–8 AM by default) every alert arrives silently and no texts go out. The one exception is the bedtime warning, which exists to be heard.
+It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. During quiet hours (midnight–8 AM by default) alerts arrive silently, no texts go out, and the "still plugged in" nags pause until morning. The one exception is the bedtime warning, which exists to be heard.
 
 **Optional extras:**
 - **SMS** through Twilio for the urgent reminders.
@@ -65,7 +65,11 @@ GitHub's built-in schedule is best-effort: new schedules can take hours to start
    - **Body:** `{"ref":"main","inputs":{"mode":"run"}}`. The `"mode":"run"` matters: without it, every run would send you a setup report.
 3. Use **Test run**. A success shows status 200, and a new run appears in your **Actions** tab.
 
-The token can only start or stop this one workflow, so even if it leaked, that's all it could do. The built-in schedule stays on as a backup. If you'd like it to fire too, edit the `cron` line in `.github/workflows/charger-bot.yml` once on github.com yourself: GitHub ties a schedule to whoever last edited it.
+The token only reaches this one repo's Actions: someone holding it could start, cancel or disable runs and delete the bot's saved state, but never read your secrets or code beyond what's public.
+
+Two things keep the timer itself honest, because if it stops, nothing else will tell you:
+- **In cron-job.org, turn on failure notifications** for the job (email when it fails or gets disabled).
+- **Give the built-in schedule a nudge** as a backup: edit the `cron` line in `.github/workflows/charger-bot.yml` once on github.com yourself (even just `*/5` to `3-59/5`). GitHub ties a schedule to whoever last edited it, and so far that was a bot.
 
 ## Optional: SMS
 
@@ -117,6 +121,7 @@ Put these under **Settings → Secrets and variables → Actions → Variables**
 | `WINDOW_MINUTES` / `OVER_RATE` | from the charger | Override the pricing rule if the charger doesn't publish it |
 | `CHARGER_PORT` | first port | For chargers with more than one plug |
 | `TIMEZONE` | the charger's | e.g. `America/New_York` |
+| `IDLE_MINUTES` / `AUTO_STOP_LEAD` | `10` / `5` | How long without energy counts as "charging done"; how early auto-stop may act |
 | `DEBUG` | `false` | Print details in the run logs. **The logs are public on a public repo.** |
 
 ## Run it on your own computer instead
@@ -135,7 +140,8 @@ It needs only Python 3.10+, with no packages to install.
 
 - **Basic mode estimates the start time.** Without the login, the bot sees when the charger flips from "available" to "in use" and assumes you plugged in at the earlier check, so reminders come early rather than late. If checks stop for more than 45 minutes, it can only start counting when it next sees the session, and it tells you so. With the login, times are exact.
 - **GitHub disables workflows after 60 days without activity** in a public repository, which would also stop the outside timer. The bot re-enables its own workflow once a week to reset that clock. If GitHub ever disables it anyway, click **Enable workflow** in the Actions tab.
-- **If the bot itself breaks** (the charger can't be reached for 30 minutes, the login stops working for 15, or an unexpected error), you get a notification. It never just goes quiet.
+- **If the bot itself breaks** (the charger can't be reached for 30 minutes, the login stops working for 15, its saved data can't be read, or an unexpected error), you get a notification. The one thing it can't report is its own timer stopping: that's what cron-job.org's failure emails are for.
+- **Logged in, the bot ends a session only when charge.id says it's over or the cable is out.** If your session can't be matched (for example it was started from another account), it falls back to watching the charger itself.
 - **GitHub Actions is meant for software projects.** A light check every 5 minutes is common practice, but if you'd rather not rely on it, run the bot on your own computer (above).
 - **charge.id has its own text alerts** (Profile → Notifications: "Upcoming idle fees", "Charging stopped, fees continue"…). They're worth turning on, but they key off idle fees, not the 5-hour switch, so they may stay silent when it matters.
 - **Unofficial.** The bot uses the same endpoints as the charge.id website, checking every few minutes. It isn't affiliated with ChargeLab or any charging network, and it could break if they change their site.
@@ -143,7 +149,7 @@ It needs only Python 3.10+, with no packages to install.
 ## Development
 
 ```bash
-python3 -m unittest -v      # 58 tests, no network needed
+python3 -m unittest -v      # 69 tests, no network needed
 ```
 
 `chargebot.py` is one file: config, pricing parser, a pure decision engine (`Engine.tick`) that's easy to test, and thin network clients for ChargeLab, ntfy, Twilio and the login refresh.

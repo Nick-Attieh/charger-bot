@@ -25,6 +25,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -49,6 +50,9 @@ DEFAULT_COGNITO_REGION = "us-east-1"
 USER_AGENT = f"chargebot/{__version__}"
 
 SESSION_PORT_STATUSES = {"SESSION"}
+# A session is only over when charge.id says so: a completeTime, or one of these statuses.
+# Anything else (CHARGING, or a status we haven't seen) counts as still running.
+FINISHED_SESSION_STATUSES = {"SUCCESSFUL", "COMPLETED", "FAILED", "CANCELLED", "CANCELED", "ENDED", "FINISHED"}
 FREE_PORT_STATUSES = {"AVAILABLE"}
 ENERGY_STEP_KWH = 0.1  # less than this added over IDLE_MINUTES = "not charging"
 STOP_CONFIRM_MINUTES = 15  # verification window after an auto-stop
@@ -356,8 +360,12 @@ class SessionInfo:
             cost=float(cost) if cost is not None else None,
             currency=totals.get("currency") or "CAD",
             stop_initiated=bool(data.get("stopInitiated")),
-            active=(status == "CHARGING") if active is None else active,
+            active=session_running(data) if active is None else active,
         )
+
+
+def session_running(data: dict) -> bool:
+    return not (data.get("completeTime") or str(data.get("status") or "").upper() in FINISHED_SESSION_STATUSES)
 
 
 # --------------------------------------------------------------------------- engine
@@ -411,7 +419,7 @@ def quiet_period_at(quiet_hours: tuple[time, time] | None, tz: ZoneInfo, dt: dat
 def apply_quiet(note: Notify, quiet_hours, tz: ZoneInfo, now: datetime) -> Notify:
     """One policy for every alert: silent and no SMS during quiet hours. The bedtime
     warning is exempt: it exists to be heard, even if a delayed check sends it late."""
-    if note.kind != "bedtime" and quiet_period_at(quiet_hours, tz, now):
+    if note.kind != "bedtime" and "bedtime" not in note.marks and quiet_period_at(quiet_hours, tz, now):
         note.priority = min(note.priority, 2)
         note.sms = False
     return note
@@ -558,19 +566,33 @@ class Engine:
         if free:
             state["last_seen_available"] = iso(now)
 
+        if free:
+            state.pop("port_hold", None)
+            state.pop("unmatched_busy_at", None)
+        if active:
+            state.pop("unmatched_busy_at", None)
+
         if rec is not None:
             paused_done = rec.get("stop_effective") is True
+            if active:
+                rec.pop("missing_at", None)
             if self.trusted and rec.get("id") and not active:
-                # The charge.id session itself says it's over.
-                if rec.get("stop_requested_at") and rec.get("stop_effective") is None:
+                # Over only when charge.id says so (the session reports finished), or the
+                # cable is out. A session that simply vanished must be missing on two checks
+                # in a row, so one bad answer can't end tracking.
+                over = session is not None or free
+                if session is None and not free:
+                    if rec.get("missing_at"):
+                        over = True
+                    else:
+                        rec["missing_at"] = iso(now)
+                if over and rec.get("stop_requested_at") and rec.get("stop_effective") is None:
                     pass  # auto-stop verification below will settle it
-                elif paused_done:
-                    if free:
-                        state["session"] = None  # already confirmed; nothing more to say
-                    return out
-                else:
+                elif over:
                     state["session"] = None
-                    return out + [self._summary(now, rec)]
+                    if busy:
+                        state["port_hold"] = True  # cable still in: don't start a ghost session
+                    return out if paused_done else out + [self._summary(now, rec)]
             elif free and not active:
                 if paused_done or self.trusted:
                     state["session"] = None
@@ -587,15 +609,26 @@ class Engine:
             rec["free_seen_at"] = None
 
         if rec is None:
-            # Trusted login data: only an active charge.id session starts tracking (the port
-            # can stay "in use" after a stopped session while the cable is still in).
-            starts = active if self.trusted else (busy or active)
+            starts = busy or active
+            if self.trusted and not active:
+                # Logged in, the port says "in use", but no charge.id session matches. Right
+                # after a session ended with the cable still in, that's expected. Otherwise
+                # (a session from another account, an API mismatch) fall back to watching the
+                # port, after two checks in a row so a blip doesn't start anything.
+                if not busy or state.get("port_hold"):
+                    starts = False
+                elif not state.get("unmatched_busy_at"):
+                    state["unmatched_busy_at"] = iso(now)
+                    starts = False
             if not starts:
                 return out
-            rec = self._new_record(now, session)
+            state.pop("unmatched_busy_at", None)
+            rec = self._new_record(now, None if (self.trusted and not active) else session)
             state["session"] = rec
         elif session and active and rec.get("id") and session.id != rec["id"]:
-            rec = self._new_record(now, session)  # a different session than the one we tracked
+            if rec.get("stop_effective") is not True:
+                out.append(self._summary(now, rec))  # the old one ended between checks
+            rec = self._new_record(now, session)
             state["session"] = rec
         elif session and active and not rec.get("id"):
             if abs(session.start - from_iso(rec["start"])) <= timedelta(minutes=45):
@@ -660,6 +693,9 @@ class Engine:
             rec["sent"].extend(k for k in due if k not in rec["sent"])
             note = self._compose(now, rec, best, D, cstate, also=due)
             note.marks = tuple(due)
+            if "bedtime" in due and best != "bedtime" and self.cfg.has_sms:
+                note.sms = True  # it carries the bedtime warning: same treatment
+                rec["last_sms"] = iso(now)
             return note
 
         # Recurring nag once the window has closed: never during quiet hours, backing off
@@ -690,7 +726,7 @@ class Engine:
 
         def overnight(period) -> str:
             cost_by_morning = (period[1] - D).total_seconds() / 3600 * self.pricing.over_rate
-            return f"~{self.money(cost_by_morning)} by {self.clock(period[1])} if left in."
+            return f"~{self.money(cost_by_morning)} by {self.clock(period[1])}."
 
         if kind == "start":
             if D is None:
@@ -699,7 +735,7 @@ class Engine:
                 msg = f"Then {self.rate}."
                 period = self.quiet_period(D)
                 if period:
-                    msg += f" That's after {self.clock(period[0])}: {overnight(period)}"
+                    msg += f" Left in overnight: {overnight(period)}"
                 note = Notify("start", f"🔌 Unplug by {until}", msg + late, 3, ("electric_plug",), url=url)
         elif kind == "done":
             bits = []
@@ -712,12 +748,16 @@ class Engine:
             note = Notify("done", "✅ Charging done", msg + late, 3, ("white_check_mark",), url=url)
         elif kind == "bedtime":
             period = self.quiet_period(D)
-            msg = f"Free until {until}." + (f" {overnight(period)}" if period else "")
+            msg = f"Free until {until}." + (f" Left in overnight: {overnight(period)}" if period else "")
             note = Notify("bedtime", "🌙 Unplug before bed", msg + late, 4, ("crescent_moon",), url=url)
         elif kind.startswith("before-"):
             left = D - now
             prio = 4 if left <= timedelta(minutes=self.cfg.sms_from_minutes_before + 1) else 3
-            note = Notify(kind, f"⏰ {fmt_dur(left)} left to unplug", f"Free until {until}.{charging}{late}", prio, ("alarm_clock",), url=url)
+            msg = f"Free until {until}.{charging}"
+            period = self.quiet_period(D) if "bedtime" in also else None
+            if period:
+                msg += f" Left in overnight: {overnight(period)}"
+            note = Notify(kind, f"⏰ {fmt_dur(left)} left to unplug", msg + late, prio, ("alarm_clock",), url=url)
         elif kind == "deadline":
             note = Notify("deadline", "⚠️ Unplug now", f"{self.rate} started at {until}.{charging}{late}", 5, ("warning",), url=url)
         else:  # over
@@ -818,7 +858,8 @@ class Engine:
         if not at or rec.get("stop_effective") is not None:
             return []
         D = self.deadline(rec) or at
-        if session is None and self.session_lookup_ok:
+        missing_at = from_iso(rec.get("missing_at"))
+        if session is None and self.session_lookup_ok and missing_at and missing_at < now:
             return self._stop_settled(rec, True)
         if session is not None and not session.active:
             return self._stop_settled(rec, True)
@@ -876,7 +917,7 @@ class Http:
                     _time.sleep(max(wait, 2 * (attempt + 1)))
                     continue
                 return err.code, data
-            except (urllib.error.URLError, TimeoutError, OSError) as err:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
                 if attempt < self.retries:
                     _time.sleep(2 * (attempt + 1))
                     continue
@@ -1084,7 +1125,7 @@ class CognitoAuth:
         if status != 200:
             kind = str(parsed.get("__type", "")).split("#")[-1]
             text = f"{kind or 'HTTP ' + str(status)}: {parsed.get('message', '')}".strip(": ")
-            if status >= 500 or status == 429:
+            if status >= 500 or status == 429 or kind in {"TooManyRequestsException", "LimitExceededException", "InternalErrorException"}:
                 raise AuthUnavailable(text)
             raise AuthError(text)
         return parsed.get("AuthenticationResult") or {}
@@ -1118,11 +1159,11 @@ class Notifier:
             try:
                 status, data = self.http.request("POST", self.cfg.ntfy_server.rstrip("/") + "/", headers, body, "ntfy publish")
                 if status >= 300:
-                    self.log(f"push failed: HTTP {status} {_error_detail(data)}")
+                    self.log(f"push failed: HTTP {status} {_error_detail(data)}", detail=True)
                 else:
                     delivered = True
             except ApiError as err:
-                self.log(f"push failed: {err}")
+                self.log(f"push failed: {err}", detail=True)
         if note.sms and self.cfg.has_sms:
             delivered = self.send_sms(f"{note.title}\n{note.message}") or delivered
         if not (self.cfg.has_ntfy or self.cfg.has_sms):
@@ -1141,10 +1182,10 @@ class Notifier:
         try:
             status, data = self.http.request("POST", url, headers, body, "sms send")
         except ApiError as err:
-            self.log(f"sms failed: {err}")
+            self.log(f"sms failed: {err}", detail=True)
             return False
         if status >= 300:
-            self.log(f"sms failed: HTTP {status} {_error_detail(data)}")
+            self.log(f"sms failed: HTTP {status} {_error_detail(data)}", detail=True)
             return False
         return True
 
@@ -1174,6 +1215,10 @@ def load_state(path: str, key: str | None = None) -> dict:
             data = json.loads(text) if text else None
         except ValueError:
             data = None
+        if data is None:
+            fresh = _fresh_state()
+            fresh["_reset"] = True  # sealed with another key: NTFY_TOPIC or CHARGER_NAME changed
+            return fresh
     if isinstance(data, dict) and data.get("version") == 1:
         return data
     return _fresh_state()
@@ -1237,10 +1282,10 @@ def find_my_session(cl: ChargeLab, token: str, charger: dict, port: dict, state:
             data = cl.session(str(data.get("sessionId")), token) or data
         return SessionInfo.from_api(data, active=True)
     rec = state.get("session") or {}
-    if rec.get("id"):  # the session we were tracking left the active list: look it up directly
+    if rec.get("id"):  # the session we were tracking left the active list: ask about it directly
         data = cl.session(rec["id"], token)
         if data:
-            return SessionInfo.from_api(data, active=False)
+            return SessionInfo.from_api(data)  # its own status says whether it's really over
     return None
 
 
@@ -1254,15 +1299,16 @@ def _note_failure(state: dict, now: datetime, err: Exception, send, log) -> None
         send(Notify("bot_error", "⚠️ chargebot can't reach the charger", f"Keeping time-based reminders going. ({err})", 4, ("warning",)))
 
 
-def _note_auth_problem(state: dict, now: datetime, err: Exception, send, log) -> None:
+def _note_auth_problem(state: dict, now: datetime, err: Exception, send, log, fingerprint: str = "") -> None:
     """Warn about the login once, and only after it has failed for 15 minutes straight.
     The bot keeps working in basic mode, so there's no need to nag: one alert per
-    episode, until the login works again (or the secret changes)."""
+    episode, until the login works again or the secret changes."""
     log(f"login problem: {err}")
     first = from_iso(state.get("auth_failing_since")) or now
     state["auth_failing_since"] = iso(first)
-    if now - first >= timedelta(minutes=15) and not state.get("auth_warned_at"):
-        state["auth_warned_at"] = iso(now)
+    already = state.get("auth_warned_at") and state.get("auth_warned_fp") == fingerprint
+    if now - first >= timedelta(minutes=15) and not already:
+        state["auth_warned_at"], state["auth_warned_fp"] = iso(now), fingerprint
         msg = f"Reminders keep working in basic mode. Redo the login step only if you want the extras back. ({err})"
         send(Notify("auth_error", "⚠️ charge.id login expired", msg, 3, ("key",)))
 
@@ -1293,6 +1339,28 @@ def _undo_reminder(state: dict, note: Notify, snap: dict | None) -> None:
 
 
 REMINDER_KINDS = ("start", "done", "bedtime", "deadline", "over")
+OUTBOX_MAX_AGE = timedelta(hours=2)
+
+
+def _queue(state: dict, note: Notify, now: datetime) -> None:
+    item = asdict(note)
+    item["tags"], item["marks"], item["queued_at"] = list(note.tags), list(note.marks), iso(now)
+    state["outbox"] = (state.get("outbox") or [])[-4:] + [item]
+
+
+def _flush_outbox(state: dict, now: datetime, send) -> None:
+    """Retry alerts (summaries, errors) that didn't get through last time; give up after 2 hours."""
+    kept = []
+    for item in state.pop("outbox", None) or []:
+        queued = from_iso(item.get("queued_at")) or now
+        if now - queued > OUTBOX_MAX_AGE:
+            continue
+        fields = {k: item[k] for k in ("kind", "title", "message", "priority", "sms", "url") if k in item}
+        note = Notify(tags=tuple(item.get("tags") or ()), **fields)
+        if not send(note):
+            kept.append(item)
+    if kept:
+        state["outbox"] = kept
 
 
 def _deliver(engine: Engine, actions: list, snap, notifier: Notifier, cl: ChargeLab, token, session, now, log) -> None:
@@ -1307,8 +1375,12 @@ def _deliver(engine: Engine, actions: list, snap, notifier: Notifier, cl: Charge
                 notifier.send(note)
             continue
         delivered = notifier.send(action)
-        if not delivered and (action.kind in REMINDER_KINDS or action.kind.startswith("before-")):
-            _undo_reminder(engine.state, action, snap)
+        if delivered:
+            continue
+        if action.kind in REMINDER_KINDS or action.kind.startswith("before-"):
+            _undo_reminder(engine.state, action, snap)  # the engine will send it again, fresh
+        else:
+            _queue(engine.state, action, now)
 
 
 def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: datetime | None = None, notifier=None) -> int:
@@ -1327,6 +1399,11 @@ def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: dateti
         return notifier.send(apply_quiet(note, cfg.quiet_hours, tz, now))
 
     try:
+        if state.pop("_reset", False):
+            send(Notify("bot_error", "⚠️ chargebot started fresh",
+                        "Its saved data couldn't be read (did NTFY_TOPIC or CHARGER_NAME change?). "
+                        "A session in progress may show estimated times.", 3, ("warning",)))
+        _flush_outbox(state, now, send)
         return _run_tick(cfg, state, state_path, key, http, now, notifier, send, log)
     except Exception as err:  # never fail silently: tell the phone, keep the state
         log(f"unexpected error: {type(err).__name__}")
@@ -1360,7 +1437,13 @@ def _run_tick(cfg, state, state_path, key, http, now, notifier, send, log) -> in
     except (ConfigError, ValueError, KeyError) as err:
         log(f"config error: {err}")
         return 2
-    pricing = parse_pricing(charger, cfg)
+    try:
+        pricing = parse_pricing(charger, cfg)
+    except Exception as err:  # odd pricing data: keep using what worked last time
+        if not state.get("pricing"):
+            raise
+        log(f"pricing unreadable ({type(err).__name__}); using the last known rules")
+        pricing = Pricing(**state["pricing"])
     state["tz"], state["pricing"] = tz.key, asdict(pricing)
 
     session = None
@@ -1368,30 +1451,31 @@ def _run_tick(cfg, state, state_path, key, http, now, notifier, send, log) -> in
     lookup_ok = True
     if cfg.chargelab_login:
         auth_store = state.setdefault("auth", {})
+        auth = None
         try:
-            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, auth_store).access_token()
+            auth = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, auth_store)
+            token = auth.access_token()
             save_state(state_path, state, key)  # a rotated login must survive anything that follows
-            try:
-                session = find_my_session(cl, token, charger, port, state)
-            except (KeyError, ValueError, TypeError) as err:
-                lookup_ok = False
-                log(f"session data unreadable ({type(err).__name__}); using basic mode this check")
             state.pop("auth_failing_since", None)
             state.pop("auth_warned_at", None)
+            session = find_my_session(cl, token, charger, port, state)
         except AuthUnavailable as err:
             lookup_ok = False
             log(f"login service unreachable: {err}")
         except AuthError as err:
             lookup_ok = False
-            _note_auth_problem(state, now, err, send, log)
+            _note_auth_problem(state, now, err, send, log, auth.vault.fingerprint if auth else "")
         except ApiError as err:
             lookup_ok = False
             if err.status == 401:
                 auth_store.pop("access", None)
                 auth_store.pop("access_expires", None)
-                _note_auth_problem(state, now, err, send, log)
+                _note_auth_problem(state, now, err, send, log, auth.vault.fingerprint if auth else "")
             else:
-                log(f"session lookup failed: {err}")
+                log(f"session lookup failed: {err}", detail=True)
+        except Exception as err:  # malformed session data: basic mode for this check
+            lookup_ok = False
+            log(f"session data unreadable ({type(err).__name__}); using basic mode this check", detail=True)
 
     engine = Engine(cfg, state, pricing, tz, charger_page_url(cfg))
     engine.session_lookup_ok = lookup_ok

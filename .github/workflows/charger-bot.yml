@@ -51,15 +51,22 @@ jobs:
           restore-keys: chargebot-state-
 
       # A cache hiccup must not replace good state (an in-progress session, or a rotated
-      # charge.id login) with a blank one.
+      # charge.id login) with a blank one. Skip only while the newest snapshot is recent,
+      # so a snapshot that can never be restored doesn't silence the bot for good.
       - name: Guard against a failed restore
         id: guard
         if: steps.restore.outputs.cache-matched-key == ''
         run: |
-          n=$(gh api "repos/$REPO/actions/caches?key=chargebot-state-&ref=$REF" --jq '.total_count' 2>/dev/null || echo 0)
-          if [ "${n:-0}" -gt 0 ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Saved state exists but couldn't be restored; skipping this run."
+          newest=$(gh api "repos/$REPO/actions/caches?key=chargebot-state-&ref=$REF&sort=created_at&direction=desc&per_page=1" \
+            --jq '.actions_caches[0].created_at // empty' 2>/dev/null || true)
+          if [ -n "$newest" ]; then
+            age=$(( $(date -u +%s) - $(date -u -d "$newest" +%s) ))
+            if [ "$age" -lt 1800 ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "A recent state snapshot exists but couldn't be restored; skipping this run."
+            else
+              echo "Newest snapshot is stale; starting fresh."
+            fi
           fi
 
       - name: Check the charger
@@ -89,6 +96,8 @@ jobs:
           OVER_RATE: ${{ secrets.OVER_RATE || vars.OVER_RATE }}
           CHARGER_PORT: ${{ secrets.CHARGER_PORT || vars.CHARGER_PORT }}
           TIMEZONE: ${{ secrets.TIMEZONE || vars.TIMEZONE }}
+          IDLE_MINUTES: ${{ secrets.IDLE_MINUTES || vars.IDLE_MINUTES }}
+          AUTO_STOP_LEAD: ${{ secrets.AUTO_STOP_LEAD || vars.AUTO_STOP_LEAD }}
           DEBUG: ${{ secrets.DEBUG || vars.DEBUG }}
         run: |
           mkdir -p .chargebot-state
