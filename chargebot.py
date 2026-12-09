@@ -1255,15 +1255,16 @@ def _note_failure(state: dict, now: datetime, err: Exception, send, log) -> None
 
 
 def _note_auth_problem(state: dict, now: datetime, err: Exception, send, log) -> None:
-    """Warn about the login only when it has failed for 15 minutes straight: one bad
-    answer shouldn't send you off to redo the login."""
+    """Warn about the login once, and only after it has failed for 15 minutes straight.
+    The bot keeps working in basic mode, so there's no need to nag: one alert per
+    episode, until the login works again (or the secret changes)."""
     log(f"login problem: {err}")
     first = from_iso(state.get("auth_failing_since")) or now
     state["auth_failing_since"] = iso(first)
-    warned = from_iso(state.get("auth_warned_at"))
-    if now - first >= timedelta(minutes=15) and (warned is None or now - warned >= timedelta(hours=24)):
+    if now - first >= timedelta(minutes=15) and not state.get("auth_warned_at"):
         state["auth_warned_at"] = iso(now)
-        send(Notify("auth_error", "⚠️ charge.id login expired", f"Basic reminders until you redo the login step. ({err})", 3, ("key",)))
+        msg = f"Reminders keep working in basic mode. Redo the login step only if you want the extras back. ({err})"
+        send(Notify("auth_error", "⚠️ charge.id login expired", msg, 3, ("key",)))
 
 
 def _note_crash(state: dict, now: datetime, err: Exception, send) -> None:

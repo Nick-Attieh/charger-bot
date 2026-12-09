@@ -89,7 +89,7 @@ The charger's status is public, but your session details aren't, so this part ne
 4. Paste it into a new secret named `CHARGELAB_LOGIN`.
 5. Run the workflow with **check**. The report says whether the login works.
 
-The login gives access to your charge.id account, so keep it in Secrets only. The bot reuses it for about an hour at a time, and if charge.id swaps in a new token, the bot saves that one encrypted with a key only your secret can unlock. If the login ever stops working (for example after you log out of charge.id), the bot tells you and falls back to basic reminders. Repeat steps 1–4 to refresh it.
+The login gives access to your charge.id account, so keep it in Secrets only. The bot reuses it for about an hour at a time, and if charge.id swaps in a new token, the bot saves that one encrypted with a key only your secret can unlock. If the login ever stops working (for example after you log out of charge.id), you get one alert and the bot carries on in basic mode. Redoing steps 1–4 is optional: it only brings back exact times, the "charging done" alert and real costs.
 
 ### Auto-stop (experimental, off by default)
 

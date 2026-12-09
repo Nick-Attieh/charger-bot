@@ -589,6 +589,11 @@ class RunTickTests(unittest.TestCase):
         warnings = [json.loads(c["body"]) for c in http.calls if "ntfy" in c["url"]]
         self.assertEqual(len(warnings), 1)
         self.assertIn("NotAuthorizedException", warnings[0]["message"])
+        self.assertIn("basic mode", warnings[0]["message"])
+        with contextlib.redirect_stdout(io.StringIO()):  # days later, still expired: no repeat
+            cb.run_tick(cfg, self.state, http=http, now=local(12, 0, day=17))
+            cb.run_tick(cfg, self.state, http=http, now=local(12, 0, day=20))
+        self.assertEqual(len([c for c in http.calls if "ntfy" in c["url"]]), 1)
 
     def test_outage_warns_after_30_minutes(self):
         cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t")
