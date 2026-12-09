@@ -141,6 +141,7 @@ class ParsingTests(unittest.TestCase):
     def test_formatting(self):
         self.assertEqual(cb.fmt_clock(local(17, 49), TZ), "5:49 PM")
         self.assertEqual(cb.fmt_clock(local(0, 5), TZ), "12:05 AM")
+        self.assertEqual(cb.fmt_clock(local(7, 0), TZ), "7 AM")
         self.assertEqual(cb.fmt_dur(timedelta(minutes=252)), "4h 12m")
         self.assertEqual(cb.fmt_dur(timedelta(minutes=45)), "45m")
 
@@ -165,12 +166,12 @@ class BasicModeTests(unittest.TestCase):
             ],
         )
         notes = dict(events)
-        self.assertIn("unplug by ~5:45 PM", notes["12:50"].title)
+        self.assertEqual(notes["12:50"].title, "🔌 Unplug by ~5:45 PM")
+        self.assertEqual(notes["12:50"].message, "Then $3/hr.")
         self.assertEqual(notes["17:45"].priority, 5)
-        self.assertIn("30m over", notes["18:15"].title)
-        self.assertIn("$1.50", notes["18:15"].message)
-        self.assertIn("35m past the free window", notes["18:20"].message)
-        self.assertIn("$1.75", notes["18:20"].message)
+        self.assertEqual(notes["18:15"].title, "💸 30m over · ~$1.50")
+        self.assertEqual(notes["18:15"].message, "+$3/hr until you unplug.")
+        self.assertEqual(notes["18:20"].title, "🔓 Session ended · ~$1.75 in fees")
         self.assertFalse(any(n.sms for _, n in events))  # SMS not configured
 
     def test_unplugged_in_time_has_no_fees(self):
@@ -178,7 +179,7 @@ class BasicModeTests(unittest.TestCase):
         port = lambda t: "SESSION" if local(12, 50) <= t < local(16, 0) else "AVAILABLE"
         events = run_timeline(engine, local(12, 0), local(16, 30), port)
         self.assertEqual(kinds(events), [("12:50", "start"), ("16:00", "summary")])
-        self.assertIn("No plugged-in fees", events[-1][1].message)
+        self.assertEqual(events[-1][1].title, "🔓 Session ended · no fees")
 
     def test_sms_escalation(self):
         engine = make_engine(quiet_hours=None, twilio_sid="AC1", twilio_token="t", twilio_from="+1", sms_to="+2")
@@ -204,7 +205,7 @@ class BasicModeTests(unittest.TestCase):
         engine = make_engine(quiet_hours=None)
         notes = engine.tick(local(19, 50), "SESSION", None)
         self.assertEqual(notes[0].kind, "start")
-        self.assertIn("only just spotted", notes[0].message)
+        self.assertIn("Spotted late", notes[0].message)
 
     def test_offline_charger_keeps_reminding(self):
         engine = make_engine(quiet_hours=None)
@@ -263,13 +264,13 @@ class QuietHoursTests(unittest.TestCase):
             ],
         )
         notes = dict(events)
-        self.assertIn("Heads-up", notes["21:00"].message)
-        self.assertIn("$15.25", notes["21:00"].message)  # 1:55-7:00 AM = 5h05m at $3/hr
+        self.assertEqual(notes["21:00"].message, "Then $3/hr. That's after 11 PM: ~$15.25 by 7 AM if left in.")  # 1:55-7 AM = 5h05m
         self.assertEqual(notes["22:45"].priority, 4)
         for when in ("01:25", "01:45", "01:55"):
             self.assertEqual(notes[when].priority, 2, when)  # silent while you sleep
         self.assertEqual(notes["07:00"].priority, 5)
         self.assertIn("5h 5m over", notes["07:00"].title)
+        self.assertEqual(notes["22:45"].message, "Free until ~1:55 AM. ~$15.25 by 7 AM if left in.")
 
 
 class LoggedInTests(unittest.TestCase):
@@ -302,10 +303,10 @@ class LoggedInTests(unittest.TestCase):
             ],
         )
         notes = dict(events)
-        self.assertIn("unplug by 5:49 PM", notes["12:50"].title)  # no "~": exact time
-        self.assertIn("unplug before 5:49 PM", notes["15:30"].title)
-        self.assertIn("kWh", notes["15:30"].message)
-        self.assertIn("Charging is done", notes["17:20"].message)
+        self.assertEqual(notes["12:50"].title, "🔌 Unplug by 5:49 PM")  # no "~": exact time
+        self.assertEqual(notes["15:30"].title, "✅ Charging done")
+        self.assertRegex(notes["15:30"].message, r"^\d+\.\d kWh · \$\d+\.\d\d\. Free until 5:49 PM\.$")
+        self.assertEqual(notes["17:20"].message, "Free until 5:49 PM.")
         self.assertIn("sessionId=sess-1", notes["12:50"].url)
 
     def test_still_charging_after_window_is_lower_priority(self):
@@ -313,7 +314,7 @@ class LoggedInTests(unittest.TestCase):
         sess = self.charging_until(local(23, 0))
         events = run_timeline(engine, local(12, 50), local(18, 20), lambda t: "SESSION", sess)
         notes = dict(events)
-        self.assertIn("still charging", notes["17:50"].message)
+        self.assertIn("Still charging", notes["17:50"].message)
         self.assertEqual(notes["18:05"].kind, "over")
         self.assertEqual(notes["18:05"].priority, 4)
         self.assertFalse(notes["18:05"].sms)
@@ -370,13 +371,13 @@ class AutoStopTests(unittest.TestCase):
             ],
         )
         stopped = next(n for _, n in events if getattr(n, "kind", "") == "stopped")
-        self.assertIn("before the $3.00/hr", stopped.message)
-        self.assertIn("confirm within about 15 minutes", stopped.message)
-        self.assertIn("$7.56", events[-1][1].message)  # confirmation carries the session total
+        self.assertEqual(stopped.title, "🛑 Session stopped")
+        self.assertEqual(events[-1][1].title, "✅ Billing stopped")
+        self.assertEqual(events[-1][1].message, "Total $7.56. Unplug whenever.")
         self.assertTrue(engine.state["session"]["stop_effective"])
         # Unplugging later: no fees, because billing ended at the stop.
         notes = engine.tick(local(21, 0), "AVAILABLE", None)
-        self.assertIn("No plugged-in fees", notes[0].message)
+        self.assertEqual(notes[0].title, "🔓 Session ended · no fees")
 
     def test_meter_keeps_running_after_stop(self):
         engine, events = self.run_with_stop(lambda dt: dt.total_seconds() / 3600 * 3.0, local(18, 10))
@@ -469,7 +470,7 @@ class RunTickTests(unittest.TestCase):
         payload = json.loads(pushes[0]["body"])
         self.assertEqual(payload["topic"], "my-secret-topic")
         self.assertEqual(payload["click"], "https://charge.id/abc-12")
-        self.assertIn("unplug by", payload["title"])
+        self.assertIn("Unplug by", payload["title"])
         with open(self.state, encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertEqual(saved["session"]["sent"], ["start"])
@@ -502,7 +503,7 @@ class RunTickTests(unittest.TestCase):
         stop = next(c for c in http.calls if c["url"].endswith("/core/v1/sessions/sess-1/stop?role=DRIVER"))
         self.assertEqual(stop["method"], "POST")
         titles = [json.loads(c["body"])["title"] for c in http.calls if "ntfy" in c["url"]]
-        self.assertTrue(any("Stopped your session" in t for t in titles), titles)
+        self.assertIn("🛑 Session stopped", titles)
 
     def test_expired_login_falls_back_and_warns_once(self):
         cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t", chargelab_login="R", quiet_hours=None)
@@ -528,7 +529,7 @@ class RunTickTests(unittest.TestCase):
                 cb.run_tick(cfg, self.state, http=http, now=local(12, minute))
         warnings = [json.loads(c["body"]) for c in http.calls if "ntfy" in c["url"]]
         self.assertEqual(len(warnings), 1)
-        self.assertIn("can't reach your charger", warnings[0]["title"])
+        self.assertIn("can't reach the charger", warnings[0]["title"])
 
     def test_public_ci_logs_stay_bland(self):
         cfg = cb.Config(charger_name="ABC-12", quiet_hours=None)  # no notifier: would print messages

@@ -100,7 +100,8 @@ def from_iso(value: str | None) -> datetime | None:
 def fmt_clock(dt: datetime, tz: ZoneInfo) -> str:
     local = dt.astimezone(tz)
     hour = local.hour % 12 or 12
-    return f"{hour}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
+    suffix = "AM" if local.hour < 12 else "PM"
+    return f"{hour} {suffix}" if local.minute == 0 else f"{hour}:{local.minute:02d} {suffix}"
 
 
 def fmt_dur(td: timedelta) -> str:
@@ -397,9 +398,14 @@ class Engine:
     def money(self, amount: float) -> str:
         return fmt_money(amount, self.pricing.currency)
 
+    def money_short(self, amount: float) -> str:
+        """$3 rather than $3.00 for whole amounts."""
+        text = self.money(amount)
+        return text[:-3] if text.endswith(".00") else text
+
     @property
     def rate(self) -> str:
-        return f"{self.money(self.pricing.over_rate)}/hr"
+        return f"{self.money_short(self.pricing.over_rate)}/hr"
 
     def url_for(self, rec: dict | None) -> str:
         if rec and rec.get("id"):
@@ -587,87 +593,53 @@ class Engine:
         return None
 
     def _compose(self, now, rec, kind, D, cstate, also) -> Notify:
+        """Short alerts: the title says what matters, the body adds one line."""
         approx = bool(rec.get("estimated"))
-        start = from_iso(rec["start"])
         quiet = self.in_quiet(now)
-        energy = rec.get("energy")
-        cost = rec.get("last_cost")
+        energy, cost = rec.get("energy"), rec.get("last_cost")
         url = self.url_for(rec)
-        tail = ""
-        if rec.get("late") and "start" in also and kind != "start":
-            tail = f" (I only spotted this session at {self.clock(from_iso(rec['seen_at']))}.)"
+        until = self.clock(D, approx) if D is not None else ""
+        charging = " Still charging." if cstate == "charging" else ""
+        late = " (Spotted late: start may be earlier.)" if rec.get("late") and "start" in also else ""
+
+        def overnight(period) -> str:
+            cost_by_morning = (period[1] - D).total_seconds() / 3600 * self.pricing.over_rate
+            return f"~{self.money(cost_by_morning)} by {self.clock(period[1])} if left in."
 
         if kind == "start":
             if D is None:
-                title = "🔌 Plugged in"
-                msg = f"Session started {self.clock(start, approx)}. {self.pricing.describe()}"
+                note = Notify("start", "🔌 Plugged in", self.pricing.describe() + late, 3, ("electric_plug",), url=url)
             else:
-                title = f"🔌 Plugged in: unplug by {self.clock(D, approx)}"
-                msg = (
-                    f"Session started {self.clock(start, approx)}. Unplug by {self.clock(D, approx)}. "
-                    f"After that it's {self.rate} just for being plugged in."
-                )
+                msg = f"Then {self.rate}."
                 period = self.quiet_period(D)
                 if period:
-                    overnight = (period[1] - D).total_seconds() / 3600 * self.pricing.over_rate
-                    msg += (
-                        f" Heads-up: that's after {self.clock(period[0])}. Unplug before bed or it'll be "
-                        f"about {self.money(overnight)} by {self.clock(period[1])}."
-                    )
-            if rec.get("late"):
-                msg += (
-                    " I only just spotted this session; if you plugged in earlier, your free time "
-                    "ends sooner."
-                )
-            note = Notify("start", title, msg, 3, ("electric_plug",), url=url)
+                    msg += f" That's after {self.clock(period[0])}: {overnight(period)}"
+                note = Notify("start", f"🔌 Unplug by {until}", msg + late, 3, ("electric_plug",), url=url)
         elif kind == "done":
             bits = []
             if energy is not None:
                 bits.append(f"{energy:.1f} kWh")
             if cost is not None:
-                bits.append(f"{self.money(cost)} so far")
-            added = f"Added {', '.join(bits)}. " if bits else ""
-            if D is None:
-                msg = f"{added}{self.pricing.describe()}"
-            else:
-                msg = f"{added}Staying plugged in is free until {self.clock(D, approx)}, then {self.rate}."
-            title = "✅ Charging done" + (f": unplug before {self.clock(D, approx)}" if D else "")
-            note = Notify("done", title, msg + tail, 3, ("white_check_mark",), url=url)
+                bits.append(self.money(cost))
+            msg = (" · ".join(bits) + ". ") if bits else ""
+            msg += f"Free until {until}." if D is not None else self.pricing.describe()
+            note = Notify("done", "✅ Charging done", msg + late, 3, ("white_check_mark",), url=url)
         elif kind == "bedtime":
             period = self.quiet_period(D)
-            overnight = (period[1] - D).total_seconds() / 3600 * self.pricing.over_rate if period else 0
-            msg = (
-                f"Your free window ends at {self.clock(D, approx)}. Leave it plugged in overnight and "
-                f"it's about {self.money(overnight)} by {self.clock(period[1]) if period else 'morning'}."
-            )
-            note = Notify("bedtime", "🌙 Unplug before bed", msg + tail, 4, ("crescent_moon",), url=url)
+            msg = f"Free until {until}." + (f" {overnight(period)}" if period else "")
+            note = Notify("bedtime", "🌙 Unplug before bed", msg + late, 4, ("crescent_moon",), url=url)
         elif kind.startswith("before-"):
             left = D - now
-            msg = f"Free window ends at {self.clock(D, approx)}. After that: {self.rate} while plugged in."
-            if cstate == "charging":
-                msg += " The car is still charging."
-            elif cstate == "idle":
-                msg += " Charging is done."
             prio = 4 if left <= timedelta(minutes=self.cfg.sms_from_minutes_before + 1) else 3
-            note = Notify(kind, f"⏰ {fmt_dur(left)} left to unplug", msg + tail, prio, ("alarm_clock",), url=url)
+            note = Notify(kind, f"⏰ {fmt_dur(left)} left to unplug", f"Free until {until}.{charging}{late}", prio, ("alarm_clock",), url=url)
         elif kind == "deadline":
-            msg = f"Your free window ended at {self.clock(D, approx)}. Every hour plugged in now costs {self.money(self.pricing.over_rate)}."
-            if cstate == "charging":
-                msg += " The car is still charging, so at least you're getting power for it."
-            note = Notify("deadline", f"⚠️ Unplug now: {self.rate} has started", msg + tail, 5, ("warning",), url=url)
+            note = Notify("deadline", "⚠️ Unplug now", f"{self.rate} started at {until}.{charging}{late}", 5, ("warning",), url=url)
         else:  # over
             over = now - D
-            msg = (
-                f"Free window ended at {self.clock(D, approx)}. That's about {self.money(over.total_seconds() / 3600 * self.pricing.over_rate)} "
-                f"extra so far, and it keeps adding {self.rate}."
-            )
-            if cost is not None:
-                msg += f" Session total: {self.money(cost)}."
-            prio = 5
-            if cstate == "charging":
-                msg += " The car is still charging, so you're getting power for it."
-                prio = 4
-            note = Notify("over", f"💸 Still plugged in: {fmt_dur(over)} over", msg + tail, prio, ("money_with_wings",), url=url)
+            extra = over.total_seconds() / 3600 * self.pricing.over_rate
+            prio = 4 if cstate == "charging" else 5
+            title = f"💸 {fmt_dur(over)} over · ~{self.money(extra)}"
+            note = Notify("over", title, f"+{self.rate} until you unplug.{charging}{late}", prio, ("money_with_wings",), url=url)
 
         if kind.startswith("before-") or kind in {"deadline", "over"}:
             rec["last_nag"] = iso(now)
@@ -701,17 +673,17 @@ class Engine:
         if stopped_at and rec.get("stop_effective") is not False:
             end = stopped_at
         over = end - D if D is not None and end > D else timedelta(0)
-        parts = [f"Plugged in {'~' if approx else ''}{fmt_dur(now - start)}"]
+        parts = [f"{'~' if approx else ''}{fmt_dur(now - start)}"]
         if rec.get("energy") is not None:
             parts.append(f"{rec['energy']:.1f} kWh")
         if rec.get("last_cost") is not None:
             parts.append(f"{self.money(rec['last_cost'])} total")
         if over > timedelta(minutes=5):
             extra = over.total_seconds() / 3600 * self.pricing.over_rate
-            verdict = f"About {fmt_dur(over)} past the free window, so roughly {self.money(extra)} in plugged-in fees."
+            title = f"🔓 Session ended · ~{self.money(extra)} in fees"
         else:
-            verdict = "No plugged-in fees. 🙌"
-        return Notify("summary", "🔓 Session ended", " · ".join(parts) + ". " + verdict, 2, ("unlock",))
+            title = "🔓 Session ended · no fees"
+        return Notify("summary", title, " · ".join(parts) + ".", 2, ("unlock",))
 
     # ---- auto-stop
     def _maybe_auto_stop(self, now, rec, session) -> StopSession | None:
@@ -736,18 +708,11 @@ class Engine:
         if ok:
             rec["stop_requested_at"] = iso(now)
             rec["cost_at_stop"] = session.cost if session and session.cost is not None else rec.get("last_cost")
-            if D is not None and now < D:
-                why = f"before the {self.rate} plugged-in rate kicked in"
-            else:
-                why = f"to cut off the {self.rate} plugged-in fees"
-            msg = (
-                f"Charging was done, so I stopped the session at {self.clock(now)} {why}. "
-                f"Unplug whenever you like. I'll confirm within about {STOP_CONFIRM_MINUTES} minutes that the meter stopped."
-            )
-            return [Notify("stopped", "🛑 Stopped your session", msg, 3, ("octagonal_sign",), url=self.url_for(rec))]
+            msg = f"Charging was done. Confirming billing stopped within {STOP_CONFIRM_MINUTES} min."
+            return [Notify("stopped", "🛑 Session stopped", msg, 3, ("octagonal_sign",), url=self.url_for(rec))]
         rec["stop_failed"] = True
-        msg = f"Auto-stop didn't work ({error or 'unknown error'}). Unplug to avoid {self.rate}."
-        return [Notify("stop_failed", "Couldn't stop the session", msg, 4, ("warning",), self.cfg.has_sms, self.url_for(rec))]
+        msg = f"Unplug to avoid {self.rate}. ({error or 'unknown error'})"
+        return [Notify("stop_failed", "⚠️ Couldn't stop the session", msg, 4, ("warning",), self.cfg.has_sms, self.url_for(rec))]
 
     def _check_stop_effect(self, now, rec, session) -> list[Notify]:
         at = from_iso(rec.get("stop_requested_at"))
@@ -762,12 +727,8 @@ class Engine:
         if session.cost is not None and base is not None and session.cost > base + 0.04:
             rec["stop_effective"] = False
             self.state["auto_stop_disabled"] = True
-            msg = (
-                f"The session cost went from {self.money(base)} to {self.money(session.cost)} after I stopped it, "
-                f"so this charger keeps billing until you unplug. I've turned auto-stop off. "
-                f"Unplug to stop the {self.rate}."
-            )
-            return [Notify("stop_ineffective", "⚠️ Stopping didn't stop the meter", msg, 5, ("warning",), self.cfg.has_sms, self.url_for(rec))]
+            msg = f"Unplug to end the {self.rate}. Auto-stop is now off."
+            return [Notify("stop_ineffective", "⚠️ Stop didn't end billing", msg, 5, ("warning",), self.cfg.has_sms, self.url_for(rec))]
         if now - at >= timedelta(minutes=STOP_CONFIRM_MINUTES):
             rec["stop_effective"] = True
             return [self._stop_confirmed(rec, session.cost)]
@@ -775,12 +736,8 @@ class Engine:
 
     def _stop_confirmed(self, rec, cost) -> Notify:
         cost = cost if cost is not None else rec.get("cost_at_stop")
-        total = f" Session total: {self.money(cost)}." if cost is not None else ""
-        msg = (
-            "The meter stayed put after I stopped the session, so you're not paying to stay plugged in."
-            f"{total} Unplug whenever."
-        )
-        return Notify("stop_confirmed", "✅ Confirmed: billing stopped", msg, 2, ("white_check_mark",), url=self.url_for(rec))
+        msg = (f"Total {self.money(cost)}. " if cost is not None else "") + "Unplug whenever."
+        return Notify("stop_confirmed", "✅ Billing stopped", msg, 2, ("white_check_mark",), url=self.url_for(rec))
 
 
 # --------------------------------------------------------------------------- network
@@ -1154,8 +1111,8 @@ def _note_failure(state: dict, now: datetime, err: Exception, notifier: Notifier
         notifier.send(
             Notify(
                 "bot_error",
-                "chargebot can't reach your charger",
-                f"Reminders are paused until it can. Last error: {err}",
+                "⚠️ chargebot can't reach the charger",
+                f"Reminders paused. ({err})",
                 4,
                 ("warning",),
             )
@@ -1170,9 +1127,8 @@ def _note_auth_problem(state: dict, now: datetime, err: Exception, notifier: Not
         notifier.send(
             Notify(
                 "auth_error",
-                "chargebot: charge.id login stopped working",
-                f"I'm falling back to basic reminders. Grab a fresh login (see README) and update "
-                f"CHARGELAB_LOGIN. Details: {err}",
+                "⚠️ charge.id login expired",
+                f"Basic reminders until you redo the login step. ({err})",
                 3,
                 ("key",),
             )
@@ -1313,7 +1269,7 @@ def run_test(cfg: Config, http: Http | None = None) -> int:
         Notify(
             "test",
             "👋 chargebot test",
-            "Notifications work. You'll hear from me when you plug in.",
+            "Notifications work.",
             3,
             ("wave",),
             sms=cfg.has_sms,

@@ -13,12 +13,12 @@ chargebot watches the charger and reminds me before that happens.
 
 | When | You get |
 |---|---|
-| You plug in | 🔌 "Plugged in: unplug by 5:49 PM" (with a warning if that falls overnight) |
-| Before bed, if the window ends overnight | 🌙 "Unplug before bed: it'll be about $15 by 7:00 AM" |
+| You plug in | 🔌 "Unplug by 5:49 PM" (plus the overnight cost if that falls after bedtime) |
+| Before bed, if the window ends overnight | 🌙 "Unplug before bed" (~$15 by 7 AM if left in) |
 | 1 hour, 30 min and 15 min before the switch | ⏰ "15m left to unplug" |
-| At the switch | ⚠️ "Unplug now: $3.00/hr has started" |
-| Every 10 min after that | 💸 "Still plugged in: 40m over (≈ $2.00 extra so far)" |
-| You unplug | 🔓 A short summary: time, energy, cost, any fees |
+| At the switch | ⚠️ "Unplug now" |
+| Every 10 min after that | 💸 "40m over · ~$2.00" |
+| You unplug | 🔓 "Session ended · no fees", with time, energy and cost |
 
 It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. Nothing pings you during quiet hours (11 PM–7 AM by default), except silently.
 
@@ -81,7 +81,7 @@ The login gives access to your charge.id account, so keep it in Secrets only. Th
 
 **How auto-stop decides:** it only stops a session when the car has drawn no power for 10 minutes and the free window closes within 5 minutes, or has already closed. While the car is still charging, the hourly rate is buying real energy, so it leaves it alone.
 
-After a stop it watches the bill. If the cost is still rising at the next check (about 5 minutes later), you get a warning and the reminders resume. If it stays flat for 15 minutes, you get "✅ Confirmed: billing stopped".
+After a stop it watches the bill. If the cost is still rising at the next check (about 5 minutes later), you get a warning and the reminders resume. If it stays flat for 15 minutes, you get "✅ Billing stopped".
 
 ## Settings
 
