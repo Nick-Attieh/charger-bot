@@ -651,7 +651,7 @@ class Engine:
             prio = 4 if left <= timedelta(minutes=self.cfg.sms_from_minutes_before + 1) else 3
             note = Notify(kind, f"⏰ {fmt_dur(left)} left to unplug", msg + tail, prio, ("alarm_clock",), url=url)
         elif kind == "deadline":
-            msg = f"Your free window ended at {self.clock(D, approx)}. Every hour plugged in now costs {self.rate}."
+            msg = f"Your free window ended at {self.clock(D, approx)}. Every hour plugged in now costs {self.money(self.pricing.over_rate)}."
             if cstate == "charging":
                 msg += " The car is still charging, so at least you're getting power for it."
             note = Notify("deadline", f"⚠️ Unplug now: {self.rate} has started", msg + tail, 5, ("warning",), url=url)
