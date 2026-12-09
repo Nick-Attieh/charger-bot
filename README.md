@@ -72,7 +72,7 @@ The charger's status is public, but your session details aren't, so this part ne
    javascript:(()=>{const a={};document.cookie.split('; ').forEach(c=>{const i=c.indexOf('=');if(i>0){try{a[decodeURIComponent(c.slice(0,i))]=decodeURIComponent(c.slice(i+1))}catch(e){}}});try{Object.keys(localStorage).forEach(k=>{if(!(k in a))a[k]=localStorage.getItem(k)})}catch(e){}const k=Object.keys(a).find(k=>k.startsWith('CognitoIdentityServiceProvider.')&&k.endsWith('.refreshToken'));if(!k){alert('No charge.id login found. Log in on charge.id in this tab first.');return}const b=k.slice(0,-13);const v=JSON.stringify({refresh_token:a[k],device_key:a[b+'.deviceKey']||undefined});(navigator.clipboard?navigator.clipboard.writeText(v):Promise.reject()).then(()=>alert('Copied. Paste it into the CHARGELAB_LOGIN secret, then close this tab (do not log out).'),()=>prompt('Copy this into the CHARGELAB_LOGIN secret:',v))})()
    ```
 
-3. With the charge.id tab open, click the bookmark. It copies your login. Then **close the tab without logging out**: logging out cancels the copied login.
+3. With the charge.id tab open, click the bookmark. It copies your login. Closing the tab is fine; just don't press **Log out** on charge.id, because that cancels the copied login.
 4. Paste it into a new secret named `CHARGELAB_LOGIN`.
 5. To let the bot stop sessions for you, add a **variable** (Variables tab, not Secrets) named `AUTO_STOP` with the value `true`.
 6. Run the workflow with **check**. The report says whether the login works.
@@ -80,6 +80,8 @@ The charger's status is public, but your session details aren't, so this part ne
 The login gives access to your charge.id account, so keep it in Secrets only. The bot reuses it for about an hour at a time, and if charge.id swaps in a new token, the bot saves that one encrypted with a key only your secret can unlock. If the login ever stops working (for example after you log out of charge.id), the bot tells you and falls back to basic reminders. Repeat steps 1–4 to refresh it.
 
 **How auto-stop decides:** it only stops a session when the car has drawn no power for 10 minutes and the free window closes within 5 minutes, or has already closed. While the car is still charging, the hourly rate is buying real energy, so it leaves it alone.
+
+After a stop it watches the bill. If the cost is still rising at the next check (about 5 minutes later), you get a warning and the reminders resume. If it stays flat for 15 minutes, you get "✅ Confirmed: billing stopped".
 
 ## Settings
 
@@ -114,14 +116,14 @@ It needs only Python 3.10+, with no packages to install.
 ## Good to know
 
 - **Basic mode estimates the start time.** Without the login, the bot sees when the charger flips from "available" to "in use" and assumes you plugged in at the earlier check. Reminders come a few minutes early rather than late. With the login, times are exact.
-- **GitHub turns off schedules after 60 days without a push** to a public repository. GitHub emails you first; click **Enable workflow** in the Actions tab, or push any commit.
+- **GitHub turns off schedules after 60 days without activity** in a public repository. The bot re-enables its own schedule once a week to reset that clock. If GitHub ever pauses it anyway, it emails you first; click **Enable workflow** in the Actions tab.
 - **charge.id has its own text alerts** (Profile → Notifications: "Upcoming idle fees", "Charging stopped, fees continue"…). They're worth turning on, but they key off idle fees, not the 5-hour switch, so they may stay silent when it matters.
 - **Unofficial.** The bot uses the same endpoints as the charge.id website, checking every few minutes. It isn't affiliated with ChargeLab or any charging network, and it could break if they change their site.
 
 ## Development
 
 ```bash
-python3 -m unittest -v      # 39 tests, no network needed
+python3 -m unittest -v      # 40 tests, no network needed
 ```
 
 `chargebot.py` is one file: config, pricing parser, a pure decision engine (`Engine.tick`) that's easy to test, and thin network clients for ChargeLab, ntfy, Twilio and the login refresh.

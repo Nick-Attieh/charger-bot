@@ -4,6 +4,7 @@ name: Charger bot
 on:
   schedule:
     - cron: "*/5 * * * *"
+    - cron: "23 9 * * 1" # weekly keep-alive, see the last step
   workflow_dispatch:
     inputs:
       mode:
@@ -85,3 +86,12 @@ jobs:
           OLD_KEY: ${{ steps.restore.outputs.cache-matched-key }}
           REPO: ${{ github.repository }}
         run: gh api -X DELETE "repos/$REPO/actions/caches?key=$OLD_KEY" > /dev/null || true
+
+      # GitHub pauses scheduled workflows in public repos after 60 days without
+      # repository activity. Re-enabling the workflow once a week resets that clock.
+      - name: Keep the schedule alive
+        if: github.event.schedule == '23 9 * * 1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh api -X PUT "repos/$REPO/actions/workflows/charger-bot.yml/enable" > /dev/null && echo "keep-alive ok" || echo "keep-alive failed"

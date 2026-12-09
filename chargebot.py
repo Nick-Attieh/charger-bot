@@ -51,6 +51,7 @@ USER_AGENT = f"chargebot/{__version__}"
 SESSION_PORT_STATUSES = {"SESSION"}
 FREE_PORT_STATUSES = {"AVAILABLE"}
 ENERGY_STEP_KWH = 0.1  # less than this added over IDLE_MINUTES = "not charging"
+STOP_CONFIRM_MINUTES = 15  # cost flat this long after an auto-stop = billing really stopped
 
 
 class ConfigError(Exception):
@@ -387,6 +388,7 @@ class Engine:
     def __init__(self, cfg: Config, state: dict, pricing: Pricing, tz: ZoneInfo, charger_url: str):
         self.cfg, self.state, self.pricing, self.tz = cfg, state, pricing, tz
         self.charger_url = charger_url
+        self.session_lookup_ok = True  # False when the session lookup failed this check
 
     # ---- formatting
     def clock(self, dt: datetime, approx: bool = False) -> str:
@@ -740,7 +742,7 @@ class Engine:
                 why = f"to cut off the {self.rate} plugged-in fees"
             msg = (
                 f"Charging was done, so I stopped the session at {self.clock(now)} {why}. "
-                "Unplug whenever you like. I'll tell you if the meter keeps running anyway."
+                f"Unplug whenever you like. I'll confirm within about {STOP_CONFIRM_MINUTES} minutes that the meter stopped."
             )
             return [Notify("stopped", "🛑 Stopped your session", msg, 3, ("octagonal_sign",), url=self.url_for(rec))]
         rec["stop_failed"] = True
@@ -751,9 +753,11 @@ class Engine:
         at = from_iso(rec.get("stop_requested_at"))
         if not at or rec.get("stop_effective") is not None:
             return []
-        if session is None:  # the session is gone, so billing is over
-            rec["stop_effective"] = True
-            return []
+        if session is None:
+            if not self.session_lookup_ok:
+                return []  # couldn't look it up this time; decide on a later check
+            rec["stop_effective"] = True  # the session is gone, so billing is over
+            return [self._stop_confirmed(rec, None)]
         base = rec.get("cost_at_stop")
         if session.cost is not None and base is not None and session.cost > base + 0.04:
             rec["stop_effective"] = False
@@ -764,9 +768,19 @@ class Engine:
                 f"Unplug to stop the {self.rate}."
             )
             return [Notify("stop_ineffective", "⚠️ Stopping didn't stop the meter", msg, 5, ("warning",), self.cfg.has_sms, self.url_for(rec))]
-        if now - at >= timedelta(minutes=30):
+        if now - at >= timedelta(minutes=STOP_CONFIRM_MINUTES):
             rec["stop_effective"] = True
+            return [self._stop_confirmed(rec, session.cost)]
         return []
+
+    def _stop_confirmed(self, rec, cost) -> Notify:
+        cost = cost if cost is not None else rec.get("cost_at_stop")
+        total = f" Session total: {self.money(cost)}." if cost is not None else ""
+        msg = (
+            "The meter stayed put after I stopped the session, so you're not paying to stay plugged in."
+            f"{total} Unplug whenever."
+        )
+        return Notify("stop_confirmed", "✅ Confirmed: billing stopped", msg, 2, ("white_check_mark",), url=self.url_for(rec))
 
 
 # --------------------------------------------------------------------------- network
@@ -1192,6 +1206,7 @@ def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: dateti
 
     session = None
     token = None
+    lookup_ok = True
     if cfg.chargelab_login:
         try:
             auth_store = state.setdefault("auth", {})
@@ -1199,14 +1214,17 @@ def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: dateti
             session = find_my_session(cl, token, charger, port, state)
             state.pop("auth_warned_at", None)
         except AuthError as err:
+            lookup_ok = False
             _note_auth_problem(state, now, err, notifier, log)
         except ApiError as err:
+            lookup_ok = False
             if err.status in (401, 403):
                 _note_auth_problem(state, now, err, notifier, log)
             else:
                 log(f"session lookup failed: {err}")
 
     engine = Engine(cfg, state, pricing, tz, charger_page_url(cfg))
+    engine.session_lookup_ok = lookup_ok
     for action in engine.tick(now, port.get("status"), session):
         if isinstance(action, StopSession):
             try:

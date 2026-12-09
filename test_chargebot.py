@@ -359,9 +359,20 @@ class AutoStopTests(unittest.TestCase):
         engine, events = self.run_with_stop(lambda dt: 0.0, local(19, 0))
         self.assertEqual(
             kinds(events),
-            [("12:50", "start"), ("15:30", "done"), ("17:20", "before-30"), ("17:40", "before-10"), ("17:45", "STOP"), ("17:45", "stopped")],
+            [
+                ("12:50", "start"),
+                ("15:30", "done"),
+                ("17:20", "before-30"),
+                ("17:40", "before-10"),
+                ("17:45", "STOP"),
+                ("17:45", "stopped"),
+                ("18:00", "stop_confirmed"),  # cost flat for 15 minutes
+            ],
         )
-        self.assertIn("before the $3.00/hr", events[-1][1].message)
+        stopped = next(n for _, n in events if getattr(n, "kind", "") == "stopped")
+        self.assertIn("before the $3.00/hr", stopped.message)
+        self.assertIn("confirm within about 15 minutes", stopped.message)
+        self.assertIn("$7.56", events[-1][1].message)  # confirmation carries the session total
         self.assertTrue(engine.state["session"]["stop_effective"])
         # Unplugging later: no fees, because billing ended at the stop.
         notes = engine.tick(local(21, 0), "AVAILABLE", None)
@@ -376,6 +387,19 @@ class AutoStopTests(unittest.TestCase):
         # Normal reminders resume straight away.
         self.assertIn(("17:50", "deadline"), ks)
         self.assertIn(("18:05", "over"), ks)
+
+    def test_failed_lookup_after_stop_is_not_taken_as_success(self):
+        engine = make_engine(quiet_hours=None, auto_stop=True)
+        idle = cb.SessionInfo.from_api(session_json(self.start, 20.0, 7.2))
+        engine.tick(local(17, 30), "SESSION", idle)
+        engine.tick(local(17, 45), "SESSION", idle)
+        engine.after_stop(local(17, 45), idle, ok=True)
+        engine.session_lookup_ok = False
+        self.assertEqual(engine.tick(local(17, 50), "SESSION", None), [])
+        self.assertIsNone(engine.state["session"]["stop_effective"])
+        engine.session_lookup_ok = True
+        notes = engine.tick(local(17, 55), "SESSION", None)  # really gone now
+        self.assertEqual([n.kind for n in notes], ["stop_confirmed"])
 
     def test_no_stop_while_still_charging(self):
         engine = make_engine(quiet_hours=None, auto_stop=True)
