@@ -14,14 +14,14 @@ from zoneinfo import ZoneInfo
 
 import chargebot as cb
 
-TZ = ZoneInfo("America/Toronto")
+TZ = ZoneInfo("America/New_York")
 
 # Shape of a real ChargeLab charger response, with identifying details removed.
 CHARGER = {
     "chargerId": "charger-1",
     "name": "ABC-12",
     "type": "Level 2",
-    "location": {"timeZone": "America/Toronto"},
+    "location": {"timeZone": "America/New_York"},
     "ports": [{"portId": "1", "status": "AVAILABLE", "connectorTypes": ["J1772"]}],
     "currentPrice": {
         "currency": "CAD",
@@ -44,7 +44,7 @@ CHARGER = {
 }
 
 
-def local(h, m=0, day=8):
+def local(h, m=0, day=15):
     return datetime(2026, 12, day, h, m, tzinfo=TZ).astimezone(timezone.utc)
 
 
@@ -53,7 +53,7 @@ def session_json(start_local, energy=0.0, cost=0.0, status="CHARGING", stop=Fals
         "sessionId": sid,
         "chargerId": "charger-1",
         "portId": "1",
-        "createTime": start_local.astimezone(TZ).isoformat(timespec="milliseconds") + "[America/Toronto]",
+        "createTime": start_local.astimezone(TZ).isoformat(timespec="milliseconds") + "[America/New_York]",
         "status": status,
         "runningTotals": {"cost": cost, "currency": "CAD", "consumedEnergyKilowattHours": energy},
         "idleFeeStatus": "NOT_IMPOSED",
@@ -93,10 +93,10 @@ def kinds(events):
 
 class ParsingTests(unittest.TestCase):
     def test_parse_chargelab_timestamp(self):
-        dt = cb.parse_ts("2026-12-08T12:49:42.352-05:00[America/Toronto]")
-        self.assertEqual(dt.astimezone(timezone.utc), datetime(2026, 12, 8, 17, 49, 42, 352000, tzinfo=timezone.utc))
-        self.assertEqual(cb.parse_ts("2026-12-08T17:49:42Z").hour, 17)
-        self.assertEqual(cb.parse_ts("2026-12-08T17:49:42.1-05:00").microsecond, 100000)
+        dt = cb.parse_ts("2026-03-17T09:15:00.123-04:00[America/New_York]")
+        self.assertEqual(dt.astimezone(timezone.utc), datetime(2026, 3, 17, 13, 15, 0, 123000, tzinfo=timezone.utc))
+        self.assertEqual(cb.parse_ts("2026-03-17T13:15:00Z").hour, 13)
+        self.assertEqual(cb.parse_ts("2026-03-17T13:15:00.1-04:00").microsecond, 100000)
 
     def test_tiered_pricing(self):
         p = cb.parse_pricing(CHARGER, cb.Config())
@@ -162,7 +162,7 @@ class BasicModeTests(unittest.TestCase):
                 ("17:45", "deadline"),
                 ("18:00", "over"),
                 ("18:15", "over"),
-                ("18:20", "summary"),
+                ("18:25", "summary"),  # second "available" reading confirms the unplug
             ],
         )
         notes = dict(events)
@@ -171,14 +171,15 @@ class BasicModeTests(unittest.TestCase):
         self.assertEqual(notes["17:45"].priority, 5)
         self.assertEqual(notes["18:15"].title, "💸 30m over · ~$1.50")
         self.assertEqual(notes["18:15"].message, "+$3/hr until you unplug.")
-        self.assertEqual(notes["18:20"].title, "🔓 Session ended · ~$1.75 in fees")
+        self.assertEqual(notes["18:25"].title, "🔓 Session ended · ~$1.50 in fees")  # last seen plugged in 18:15
+        self.assertEqual(notes["18:25"].message, "~5h 30m.")
         self.assertFalse(any(n.sms for _, n in events))  # SMS not configured
 
     def test_unplugged_in_time_has_no_fees(self):
         engine = make_engine(quiet_hours=None)
         port = lambda t: "SESSION" if local(12, 50) <= t < local(16, 0) else "AVAILABLE"
         events = run_timeline(engine, local(12, 0), local(16, 30), port)
-        self.assertEqual(kinds(events), [("12:50", "start"), ("16:00", "summary")])
+        self.assertEqual(kinds(events), [("12:50", "start"), ("16:05", "summary")])
         self.assertEqual(events[-1][1].title, "🔓 Session ended · no fees")
 
     def test_sms_escalation(self):
@@ -188,7 +189,7 @@ class BasicModeTests(unittest.TestCase):
         sms = {when: n.sms for when, n in events}
         self.assertEqual(
             sms,
-            {"12:50": False, "17:15": False, "17:35": True, "17:45": True, "18:00": False, "18:15": True, "18:30": False},
+            {"12:50": False, "17:15": False, "17:35": True, "17:45": True, "18:00": False, "18:15": True},
         )
 
     def test_missed_checks_send_only_the_most_urgent(self):
@@ -228,7 +229,7 @@ class DefaultScheduleTests(unittest.TestCase):
         cfg.twilio_sid, cfg.twilio_token, cfg.twilio_from, cfg.sms_to = "AC1", "t", "+1", "+2"
         engine = cb.Engine(cfg, {"version": 1, "session": None}, cb.parse_pricing(CHARGER, cfg), TZ, "https://charge.id/abc-12")
         port = lambda t: "SESSION" if local(12, 50) <= t < local(18, 20) else "AVAILABLE"
-        events = run_timeline(engine, local(12, 0), local(18, 20), port)
+        events = run_timeline(engine, local(12, 0), local(18, 25), port)
         self.assertEqual(
             [(w, n.kind, n.sms) for w, n in events],
             [
@@ -240,7 +241,7 @@ class DefaultScheduleTests(unittest.TestCase):
                 ("17:55", "over", False),  # nags every 10 min; texts at most every 30
                 ("18:05", "over", False),
                 ("18:15", "over", True),
-                ("18:20", "summary", False),
+                ("18:25", "summary", False),
             ],
         )
 
@@ -249,7 +250,7 @@ class QuietHoursTests(unittest.TestCase):
     def test_default_midnight_to_8am(self):
         engine = make_engine(quiet_hours=cb.Config().quiet_hours)
         port = lambda t: "SESSION" if t >= local(21, 0) else "AVAILABLE"
-        events = run_timeline(engine, local(20, 50), local(8, 30, day=9), port)
+        events = run_timeline(engine, local(20, 50), local(8, 30, day=16), port)
         notes = dict(events)
         self.assertEqual(notes["21:00"].message, "Then $3/hr. That's after 12 AM: ~$18.25 by 8 AM if left in.")  # 1:55-8 AM
         self.assertEqual(notes["23:45"].kind, "bedtime")
@@ -260,7 +261,7 @@ class QuietHoursTests(unittest.TestCase):
     def test_overnight_window(self):
         engine = make_engine(quiet_hours=(time(23), time(7)))
         port = lambda t: "SESSION" if t >= local(21, 0) else "AVAILABLE"
-        events = run_timeline(engine, local(20, 50), local(7, 30, day=9), port)
+        events = run_timeline(engine, local(20, 50), local(7, 30, day=16), port)
         self.assertEqual(
             kinds(events),
             [
@@ -270,8 +271,7 @@ class QuietHoursTests(unittest.TestCase):
                 ("01:45", "before-10"),
                 ("01:55", "deadline"),
                 ("07:00", "over"),  # nothing during quiet hours, then a nag first thing
-                ("07:15", "over"),
-                ("07:30", "over"),
+                ("07:30", "over"),  # more than an hour over: every 30 minutes
             ],
         )
         notes = dict(events)
@@ -298,7 +298,7 @@ class LoggedInTests(unittest.TestCase):
         return session_at
 
     def test_done_then_reminders(self):
-        engine = make_engine(quiet_hours=None)
+        engine = make_engine(quiet_hours=None, chargelab_login="x")
         port = lambda t: "SESSION" if local(12, 50) <= t < local(18, 0) else "AVAILABLE"
         sess = self.charging_until(local(15, 20))
         events = run_timeline(engine, local(12, 50), local(18, 0), port, lambda t: sess(t) if port(t) == "SESSION" else None)
@@ -331,44 +331,45 @@ class LoggedInTests(unittest.TestCase):
         self.assertFalse(notes["18:05"].sms)
 
 
+def finished_session(start, sid="sess-1"):
+    """What the API really returns for a completed session: SUCCESSFUL, no running totals."""
+    data = session_json(start, sid=sid)
+    data.update(status="SUCCESSFUL", stopInitiated=True)
+    data.pop("runningTotals")
+    return data
+
+
 class AutoStopTests(unittest.TestCase):
+    """Auto-stop uses the login's session data; the deadline is 17:49 for a 12:49 start."""
+
     def setUp(self):
         self.start = local(12, 49)
 
-    def session_at_factory(self, cost_after_stop):
-        stopped = {"at": None}
-        start = self.start
+    def engine(self, **kw):
+        return make_engine(quiet_hours=None, auto_stop=True, chargelab_login="x", **kw)
 
-        def session_at(t):
-            minutes = (min(t, local(15, 20)) - start).total_seconds() / 60
+    def run_with_stop(self, after_stop, end, start_tick=local(12, 50)):
+        """after_stop(t, stopped_at, base_cost) -> SessionInfo or None, used once a stop was sent."""
+        engine = self.engine()
+        events, stopped = [], {}
+        t = start_tick
+        while t <= end:
+            minutes = (min(t, local(15, 20)) - self.start).total_seconds() / 60
             energy = round(minutes * 0.139, 3)
             cost = round(energy * 0.36, 2)
-            if stopped["at"]:
-                extra = cost_after_stop(t - stopped["at"])
-                return cb.SessionInfo.from_api(session_json(start, energy, cost + extra, status="COMPLETED", stop=True), active=False)
-            return cb.SessionInfo.from_api(session_json(start, energy, cost))
-
-        return session_at, stopped
-
-    def run_with_stop(self, cost_after_stop, end):
-        engine = make_engine(quiet_hours=None, auto_stop=True)
-        session_at, stopped = self.session_at_factory(cost_after_stop)
-        events = []
-        t = local(12, 50)
-        while t <= end:
-            s = session_at(t)
+            s = after_stop(t, stopped["at"], stopped["cost"]) if stopped else cb.SessionInfo.from_api(session_json(self.start, energy, cost))
             for a in engine.tick(t, "SESSION", s):
+                when = t.astimezone(TZ).strftime("%H:%M")
+                events.append((when, a))
                 if isinstance(a, cb.StopSession):
-                    events.append((t.astimezone(TZ).strftime("%H:%M"), a))
-                    stopped["at"] = t
-                    events += [(t.astimezone(TZ).strftime("%H:%M"), n) for n in engine.after_stop(t, s, ok=True)]
-                else:
-                    events.append((t.astimezone(TZ).strftime("%H:%M"), a))
+                    stopped.update(at=t, cost=s.cost)
+                    events += [(when, n) for n in engine.after_stop(t, s, ok=True)]
             t += timedelta(minutes=5)
         return engine, events
 
-    def test_stop_just_before_window_closes(self):
-        engine, events = self.run_with_stop(lambda dt: 0.0, local(19, 0))
+    def test_stop_that_ends_the_session(self):
+        ended = lambda t, at, base: cb.SessionInfo.from_api(finished_session(self.start))
+        engine, events = self.run_with_stop(ended, local(19, 0))
         self.assertEqual(
             kinds(events),
             [
@@ -378,30 +379,45 @@ class AutoStopTests(unittest.TestCase):
                 ("17:40", "before-10"),
                 ("17:45", "STOP"),
                 ("17:45", "stopped"),
-                ("18:00", "stop_confirmed"),  # cost flat for 15 minutes
+                ("17:50", "stop_confirmed"),  # the session completed: its billing is over
             ],
         )
-        stopped = next(n for _, n in events if getattr(n, "kind", "") == "stopped")
-        self.assertEqual(stopped.title, "🛑 Session stopped")
-        self.assertEqual(events[-1][1].title, "✅ Billing stopped")
         self.assertEqual(events[-1][1].message, "Total $7.56. Unplug whenever.")
         self.assertTrue(engine.state["session"]["stop_effective"])
-        # Unplugging later: no fees, because billing ended at the stop.
-        notes = engine.tick(local(21, 0), "AVAILABLE", None)
-        self.assertEqual(notes[0].title, "🔓 Session ended · no fees")
+        # The port stays "in use" with the cable in, but no ghost session is started,
+        # and unplugging later is silent (the confirmation already said it all).
+        self.assertEqual(engine.tick(local(20, 0), "SESSION", None), [])
+        self.assertEqual(engine.tick(local(21, 0), "AVAILABLE", None), [])
+        self.assertIsNone(engine.state["session"])
 
-    def test_meter_keeps_running_after_stop(self):
-        engine, events = self.run_with_stop(lambda dt: dt.total_seconds() / 3600 * 3.0, local(18, 10))
+    def test_stop_that_keeps_billing(self):
+        def still_open(t, at, base):  # session stays CHARGING with stopInitiated; meter runs after 17:49
+            extra = max(0.0, (t - local(17, 49)).total_seconds() / 3600 * 3.0)
+            return cb.SessionInfo.from_api(session_json(self.start, 20.99, round(base + extra, 2), stop=True))
+
+        engine, events = self.run_with_stop(still_open, local(18, 15))
         ks = kinds(events)
         self.assertIn(("17:45", "STOP"), ks)
-        self.assertIn(("17:50", "stop_ineffective"), ks)
+        self.assertIn(("17:55", "stop_ineffective"), ks)  # two post-switch readings 25 cents apart
+        self.assertIn(("17:55", "deadline"), ks)  # reminders resume straight away
+        self.assertIn(("18:10", "over"), ks)
         self.assertTrue(engine.state["auto_stop_disabled"])
-        # Normal reminders resume straight away.
-        self.assertIn(("17:50", "deadline"), ks)
-        self.assertIn(("18:05", "over"), ks)
+
+    def test_no_answer_resumes_reminders(self):
+        engine = self.engine()
+        idle = cb.SessionInfo.from_api(session_json(self.start, 20.0, 7.2))
+        engine.tick(local(17, 30), "SESSION", idle)
+        self.assertTrue(any(isinstance(a, cb.StopSession) for a in engine.tick(local(17, 45), "SESSION", idle)))
+        engine.after_stop(local(17, 45), idle, ok=True)
+        engine.session_lookup_ok = False
+        for minute in (50, 55):
+            self.assertEqual(engine.tick(local(17, minute), "SESSION", None), [])
+        notes = engine.tick(local(18, 10), "SESSION", None)  # 20 min after billing would start
+        self.assertEqual([n.kind for n in notes], ["stop_unverified", "deadline"])
+        self.assertFalse(engine.state.get("auto_stop_disabled"))  # unknown is not a failure
 
     def test_failed_lookup_after_stop_is_not_taken_as_success(self):
-        engine = make_engine(quiet_hours=None, auto_stop=True)
+        engine = self.engine()
         idle = cb.SessionInfo.from_api(session_json(self.start, 20.0, 7.2))
         engine.tick(local(17, 30), "SESSION", idle)
         engine.tick(local(17, 45), "SESSION", idle)
@@ -412,6 +428,41 @@ class AutoStopTests(unittest.TestCase):
         engine.session_lookup_ok = True
         notes = engine.tick(local(17, 55), "SESSION", None)  # really gone now
         self.assertEqual([n.kind for n in notes], ["stop_confirmed"])
+
+    def test_never_stops_a_car_that_never_charged(self):
+        engine = self.engine()
+        waiting = lambda t: cb.SessionInfo.from_api(session_json(self.start, 0.0, 0.0))  # on a charge timer
+        events = run_timeline(engine, local(12, 50), local(19, 0), lambda t: "SESSION", waiting)
+        self.assertFalse(any(isinstance(a, cb.StopSession) for _, a in events))
+        self.assertNotIn("done", [getattr(a, "kind", "") for _, a in events])
+
+    def test_missing_energy_is_unknown_not_idle(self):
+        engine = self.engine()
+
+        def no_energy(t):
+            data = session_json(self.start, 5.0, 2.0)
+            del data["runningTotals"]["consumedEnergyKilowattHours"]
+            return cb.SessionInfo.from_api(data)
+
+        engine.tick(local(13, 0), "SESSION", cb.SessionInfo.from_api(session_json(self.start, 5.0, 2.0)))
+        events = run_timeline(engine, local(13, 5), local(19, 0), lambda t: "SESSION", no_energy)
+        self.assertFalse(any(isinstance(a, cb.StopSession) for _, a in events))
+        self.assertNotIn("done", [getattr(a, "kind", "") for _, a in events])
+
+    def test_stop_alerts_respect_quiet_hours(self):
+        engine = make_engine(auto_stop=True, chargelab_login="x", twilio_sid="AC1", twilio_token="t", twilio_from="+1", sms_to="+2")
+        start = local(21, 0)
+        idle = cb.SessionInfo.from_api(session_json(start, 20.0, 7.2))
+        engine.tick(local(23, 0), "SESSION", idle)
+        actions = engine.tick(local(1, 55, day=16), "SESSION", idle)  # deadline 2:00 AM
+        self.assertTrue(any(isinstance(a, cb.StopSession) for a in actions))
+        stopped = engine.after_stop(local(1, 55, day=16), idle, ok=True)[0]
+        self.assertEqual(stopped.priority, 2)
+        failed_engine = make_engine(auto_stop=True, chargelab_login="x", twilio_sid="AC1", twilio_token="t", twilio_from="+1", sms_to="+2")
+        failed_engine.tick(local(23, 0), "SESSION", idle)
+        failed_engine.tick(local(1, 55, day=16), "SESSION", idle)
+        failed = failed_engine.after_stop(local(1, 55, day=16), idle, ok=False, error="HTTP 500")[0]
+        self.assertEqual((failed.priority, failed.sms), (2, False))
 
     def test_no_stop_while_still_charging(self):
         engine = make_engine(quiet_hours=None, auto_stop=True)
@@ -445,6 +496,8 @@ class FakeHttp:
         self.calls.append({"method": method, "url": url, "headers": headers or {}, "body": body, "label": label})
         for m, needle, status, payload in self.routes:
             if m == method and needle in url:
+                if payload == "NETWORK_DOWN":
+                    raise cb.ApiError(label, None, "URLError")
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 return status, data
         return 404, b"{}"
@@ -483,7 +536,9 @@ class RunTickTests(unittest.TestCase):
         self.assertEqual(payload["click"], "https://charge.id/abc-12")
         self.assertIn("Unplug by", payload["title"])
         with open(self.state, encoding="utf-8") as fh:
-            saved = json.load(fh)
+            raw = json.load(fh)
+        self.assertEqual(raw["version"], 2)  # sealed: nothing readable in the cache
+        saved = cb.load_state(self.state, cb.state_key(cfg))
         self.assertEqual(saved["session"]["sent"], ["start"])
 
     def test_logged_in_flow_and_auto_stop(self):
@@ -526,8 +581,11 @@ class RunTickTests(unittest.TestCase):
             ]
         )
         with contextlib.redirect_stdout(io.StringIO()):
-            cb.run_tick(cfg, self.state, http=http, now=local(12, 0))
-            cb.run_tick(cfg, self.state, http=http, now=local(12, 5))
+            for minute in (0, 5, 10):
+                cb.run_tick(cfg, self.state, http=http, now=local(12, minute))
+            self.assertEqual([c for c in http.calls if "ntfy" in c["url"]], [])  # not yet: could be a blip
+            for minute in (15, 20, 25):
+                cb.run_tick(cfg, self.state, http=http, now=local(12, minute))
         warnings = [json.loads(c["body"]) for c in http.calls if "ntfy" in c["url"]]
         self.assertEqual(len(warnings), 1)
         self.assertIn("NotAuthorizedException", warnings[0]["message"])
@@ -643,6 +701,177 @@ class LoginTests(unittest.TestCase):
         with self.assertRaises(cb.AuthError) as ctx:
             self.auth(CognitoFake(set())).access_token()
         self.assertIn("NotAuthorizedException", str(ctx.exception))
+
+
+class RobustnessTests(unittest.TestCase):
+    """Fixes from the independent QA review."""
+
+    def test_late_bedtime_still_loud_and_outranks_hour_warning(self):
+        engine = make_engine(remind_before=(60, 30, 15), twilio_sid="AC1", twilio_token="t", twilio_from="+1", sms_to="+2")
+        engine.tick(local(19, 55), "AVAILABLE", None)
+        engine.tick(local(20, 0), "SESSION", None)  # start ~19:55 -> deadline ~00:55, bedtime 23:45
+        notes = engine.tick(local(0, 4, day=16), "SESSION", None)  # the 23:45 check never happened
+        self.assertEqual(notes[0].kind, "bedtime")
+        self.assertEqual((notes[0].priority, notes[0].sms), (4, True))
+
+    def test_nags_back_off_and_stop_after_a_day(self):
+        engine = make_engine(quiet_hours=None, nag_every=10)
+        engine.tick(local(8, 0), "AVAILABLE", None)
+        events = run_timeline(engine, local(8, 5), local(14, 0, day=16), lambda t: "OFFLINE" if t > local(14, 0) else "SESSION")
+        overs = [t for t, n in events if n.kind == "over"]
+        self.assertEqual(overs[:6], ["13:10", "13:20", "13:30", "13:40", "13:50", "14:20"])  # deadline 13:00
+        self.assertIn("14:50", overs)  # every 30 minutes after the first hour
+        self.assertIn("19:50", overs)
+        self.assertNotIn("19:20", overs)  # hourly after six hours
+        self.assertEqual(overs[-1], "12:50")  # nothing once it's a day over (13:00 next day)
+
+    def test_logged_in_session_end_stops_nags_even_if_port_goes_offline(self):
+        engine = make_engine(quiet_hours=None, chargelab_login="x")
+        s = cb.SessionInfo.from_api(session_json(local(12, 49), 20.0, 7.2))
+        engine.tick(local(17, 50), "SESSION", s)
+        notes = engine.tick(local(18, 0), "OFFLINE", None)  # session gone from charge.id
+        self.assertEqual([n.kind for n in notes], ["summary"])
+        self.assertIsNone(engine.state["session"])
+        self.assertEqual(engine.tick(local(18, 10), "OFFLINE", None), [])
+
+    def test_one_available_blip_does_not_restart_the_clock(self):
+        engine = make_engine(quiet_hours=None)
+        engine.tick(local(12, 45), "AVAILABLE", None)
+        engine.tick(local(12, 50), "SESSION", None)
+        start = engine.state["session"]["start"]
+        self.assertEqual(engine.tick(local(14, 0), "AVAILABLE", None), [])  # glitch
+        engine.tick(local(14, 5), "SESSION", None)
+        self.assertEqual(engine.state["session"]["start"], start)
+        self.assertEqual([n.kind for n in engine.tick(local(17, 45), "SESSION", None)], ["deadline"])
+
+    def test_estimate_from_an_earlier_session_is_not_adopted(self):
+        engine = make_engine(quiet_hours=None, chargelab_login="x")
+        engine.session_lookup_ok = False
+        engine.tick(local(9, 0), "AVAILABLE", None)
+        engine.tick(local(9, 5), "SESSION", None)  # basic-mode estimate: start 9:00
+        engine.tick(local(9, 10), "SESSION", None)
+        engine.session_lookup_ok = True
+        later = cb.SessionInfo.from_api(session_json(local(15, 0), 1.0, 0.5, sid="later"))
+        notes = engine.tick(local(15, 5), "SESSION", later)
+        self.assertEqual([n.kind for n in notes], ["start"])
+        self.assertEqual(engine.state["session"]["id"], "later")
+        self.assertEqual(engine.state["session"]["start"], cb.iso(local(15, 0)))
+
+    def test_summary_does_not_invent_fees_after_a_gap(self):
+        engine = make_engine(quiet_hours=None)
+        engine.tick(local(12, 45), "AVAILABLE", None)
+        engine.tick(local(12, 50), "SESSION", None)
+        engine.tick(local(17, 40), "SESSION", None)  # deadline ~17:45; unplugged ~17:47
+        engine.tick(local(19, 15), "AVAILABLE", None)  # next check 90 minutes later
+        notes = engine.tick(local(19, 20), "AVAILABLE", None)
+        self.assertEqual(notes[0].title, "🔓 Session ended · no fees")
+
+    def test_state_is_sealed_and_fixed_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s.json")
+            small = {"version": 1, "session": None}
+            big = {"version": 1, "session": {"sent": ["start", "before-60", "before-30"], "note": "x" * 900}}
+            cb.save_state(path, small, "key")
+            size_small = os.path.getsize(path)
+            cb.save_state(path, big, "key")
+            self.assertEqual(os.path.getsize(path), size_small)  # size says nothing about a session
+            with open(path, encoding="utf-8") as fh:
+                self.assertNotIn("before-60", fh.read())
+            self.assertEqual(cb.load_state(path, "key")["session"]["sent"][1], "before-60")
+            self.assertIsNone(cb.load_state(path, "wrong")["session"])  # wrong key: fresh start
+            self.assertIsNone(cb.load_state(path)["session"])
+            cb.save_state(path, big)  # no key: plain JSON still works (local use)
+            self.assertEqual(cb.load_state(path, "key")["session"]["note"], "x" * 900)
+
+    def test_env_file_ignores_inline_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "my.env")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write('AUTO_STOP=true  # turn on\nNTFY_TOPIC="a # b"\n# QUIET_HOURS=off\n')
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cb.load_env_file(path)
+                self.assertEqual(os.environ["AUTO_STOP"], "true")
+                self.assertEqual(os.environ["NTFY_TOPIC"], "a # b")
+                self.assertNotIn("QUIET_HOURS", os.environ)
+
+
+class RunTickRobustnessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "s.json")
+        self.env = mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"})
+        self.env.start()
+        self.out = contextlib.redirect_stdout(io.StringIO())
+        self.out.__enter__()
+
+    def tearDown(self):
+        self.out.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def charger(self, status):
+        charger = json.loads(json.dumps(CHARGER))
+        charger["ports"][0]["status"] = status
+        return {"entities": [charger]}
+
+    def pushes(self, http):
+        return [json.loads(c["body"]) for c in http.calls if "ntfy" in c["url"]]
+
+    def test_failed_push_is_retried_next_check(self):
+        cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t", quiet_hours=None)
+        http = FakeHttp([("GET", "/core/v1/chargers", 200, self.charger("AVAILABLE")), ("POST", "ntfy.sh", 429, {"error": "limit"})])
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 45))
+        http.routes[0] = ("GET", "/core/v1/chargers", 200, self.charger("SESSION"))
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 50))  # push refused
+        http.routes[1] = ("POST", "ntfy.sh", 200, {})
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 55))  # retried
+        titles = [p["title"] for p in self.pushes(http)]
+        self.assertEqual(len(titles), 2)
+        self.assertTrue(all(t.startswith("🔌 Unplug by") for t in titles))
+        self.assertEqual(cb.load_state(self.state, cb.state_key(cfg))["session"]["sent"], ["start"])
+
+    def test_charger_outage_keeps_clock_reminders_going(self):
+        cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t", quiet_hours=None)
+        http = FakeHttp([("GET", "/core/v1/chargers", 200, self.charger("AVAILABLE")), ("POST", "ntfy.sh", 200, {})])
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 45))
+        http.routes[0] = ("GET", "/core/v1/chargers", 200, self.charger("SESSION"))
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 50))
+        http.routes[0] = ("GET", "/core/v1/chargers", 503, {"message": "down"})
+        cb.run_tick(cfg, self.state, http=http, now=local(17, 45))  # charger API down at the deadline
+        self.assertEqual(self.pushes(http)[-1]["title"], "⚠️ Unplug now")
+
+    def test_login_service_blip_does_not_warn_or_burn_the_saved_token(self):
+        cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t", chargelab_login="R1", quiet_hours=None)
+        http = FakeHttp([("GET", "/core/v1/chargers", 200, self.charger("AVAILABLE")), ("POST", "cognito-idp", 0, "NETWORK_DOWN"), ("POST", "ntfy.sh", 200, {})])
+        for minute in range(0, 40, 5):
+            cb.run_tick(cfg, self.state, http=http, now=local(12, minute))
+        self.assertEqual(self.pushes(http), [])  # unreachable is not "expired"
+
+    def test_unexpected_crash_tells_the_phone_and_keeps_state(self):
+        cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t", quiet_hours=None)
+        http = FakeHttp([("GET", "/core/v1/chargers", 200, self.charger("AVAILABLE")), ("POST", "ntfy.sh", 200, {})])
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 0))
+        with mock.patch.object(cb.Engine, "tick", side_effect=RuntimeError("boom")):
+            self.assertEqual(cb.run_tick(cfg, self.state, http=http, now=local(12, 5)), 0)
+        self.assertEqual(self.pushes(http)[-1]["title"], "⚠️ chargebot hit an error")
+        self.assertIsNotNone(cb.load_state(self.state, cb.state_key(cfg)).get("last_seen_available"))
+
+    def test_rotated_login_saved_even_if_the_run_then_crashes(self):
+        cfg = cb.Config(charger_name="ABC-12", ntfy_topic="t", chargelab_login="R1", quiet_hours=None)
+        cognito = CognitoFake({"R1"}, rotate=True)
+
+        class Mixed(FakeHttp):
+            def request(self, method, url, headers=None, body=None, label="request"):
+                if "cognito" in url:
+                    return cognito.request(method, url, headers, body, label)
+                return super().request(method, url, headers, body, label)
+
+        broken = {"entities": [{"sessionId": "s", "chargerId": "charger-1", "portId": "1"}]}  # no createTime
+        http = Mixed([("GET", "/core/v1/chargers", 200, self.charger("SESSION")), ("GET", "/core/v1/sessions", 200, broken), ("POST", "ntfy.sh", 200, {})])
+        cb.run_tick(cfg, self.state, http=http, now=local(12, 0))
+        saved = cb.load_state(self.state, cb.state_key(cfg))
+        vault = cb.TokenVault("R1")
+        self.assertEqual(vault.open(saved["auth"]["refresh"]), "R2")  # the replacement token survived
 
 
 class CliTests(unittest.TestCase):

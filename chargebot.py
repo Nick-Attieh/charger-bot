@@ -15,7 +15,7 @@ chargebot watches your charger and:
     when charging is done, reports real costs, and can stop the session for
     you (auto-stop), checking afterwards that billing actually stopped
 
-Works with chargers on ChargeLab-powered networks (charge.id, EVStart and other
+Works with chargers on ChargeLab-powered networks (charge.id and other
 white-label brands). Standard library only, Python 3.10+. See README.md.
 """
 
@@ -34,7 +34,7 @@ import time as _time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -51,7 +51,8 @@ USER_AGENT = f"chargebot/{__version__}"
 SESSION_PORT_STATUSES = {"SESSION"}
 FREE_PORT_STATUSES = {"AVAILABLE"}
 ENERGY_STEP_KWH = 0.1  # less than this added over IDLE_MINUTES = "not charging"
-STOP_CONFIRM_MINUTES = 15  # cost flat this long after an auto-stop = billing really stopped
+STOP_CONFIRM_MINUTES = 15  # verification window after an auto-stop
+STATE_PAD = 8192  # the saved state is padded to a multiple of this, so its size reveals nothing
 
 
 class ConfigError(Exception):
@@ -73,11 +74,15 @@ class AuthError(Exception):
     pass
 
 
+class AuthUnavailable(AuthError):
+    """The login service couldn't be reached: says nothing about whether the login is good."""
+
+
 # --------------------------------------------------------------------------- helpers
 
 
 def parse_ts(value: str) -> datetime:
-    """Parse ChargeLab timestamps like '2026-12-08T12:49:42.352-05:00[America/Toronto]'."""
+    """Parse ChargeLab timestamps like '2026-03-17T09:15:00.123-04:00[America/New_York]'."""
     s = re.sub(r"\[[^\]]*\]$", "", value.strip())
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
@@ -367,6 +372,7 @@ class Notify:
     tags: tuple[str, ...] = ()
     sms: bool = False
     url: str | None = None
+    marks: tuple[str, ...] = ()  # one-shot reminder kinds this alert covers (undone if delivery fails)
 
 
 @dataclass
@@ -374,13 +380,44 @@ class StopSession:
     session_id: str
 
 
-_RANK = {"start": 0, "done": 1, "bedtime": 2, "deadline": 5, "over": 6}
+# Most urgent wins when several reminders fall due in one check. Bedtime outranks the
+# 60- and 30-minute reminders (it's the last loud alert before quiet hours) but not 15.
+_RANK = {"start": 0, "done": 1, "bedtime": 3.05, "deadline": 5, "over": 6}
 
 
 def _rank(kind: str) -> float:
     if kind.startswith("before-"):
-        return 3 + 1 / (int(kind.split("-", 1)[1]) + 1)  # 10 min out outranks 30 min out
+        return 3 + 1 / (int(kind.split("-", 1)[1]) + 1)  # 15 min out outranks 30 min out
     return _RANK.get(kind, 0)
+
+
+def quiet_period_at(quiet_hours: tuple[time, time] | None, tz: ZoneInfo, dt: datetime) -> tuple[datetime, datetime] | None:
+    """The quiet-hours stretch containing dt, as aware datetimes, or None."""
+    if not quiet_hours:
+        return None
+    qs, qe = quiet_hours
+    local = dt.astimezone(tz)
+    day, t = local.date(), local.time()
+    at = lambda d, tt: datetime.combine(d, tt, tzinfo=tz)  # noqa: E731
+    if qs < qe:  # e.g. 00:00-08:00
+        return (at(day, qs), at(day, qe)) if qs <= t < qe else None
+    if t >= qs:  # e.g. 23:00-07:00, before midnight
+        return at(day, qs), at(day + timedelta(days=1), qe)
+    if t < qe:  # after midnight
+        return at(day - timedelta(days=1), qs), at(day, qe)
+    return None
+
+
+def apply_quiet(note: Notify, quiet_hours, tz: ZoneInfo, now: datetime) -> Notify:
+    """One policy for every alert: silent and no SMS during quiet hours. The bedtime
+    warning is exempt: it exists to be heard, even if a delayed check sends it late."""
+    if note.kind != "bedtime" and quiet_period_at(quiet_hours, tz, now):
+        note.priority = min(note.priority, 2)
+        note.sms = False
+    return note
+
+
+NAG_BACKOFF = ((timedelta(hours=1), None), (timedelta(hours=6), 30), (timedelta(hours=24), 60))
 
 
 class Engine:
@@ -414,23 +451,21 @@ class Engine:
 
     # ---- quiet hours
     def quiet_period(self, dt: datetime) -> tuple[datetime, datetime] | None:
-        """The quiet-hours stretch containing dt, as aware datetimes, or None."""
-        if not self.cfg.quiet_hours:
-            return None
-        qs, qe = self.cfg.quiet_hours
-        local = dt.astimezone(self.tz)
-        day, t = local.date(), local.time()
-        at = lambda d, tt: datetime.combine(d, tt, tzinfo=self.tz)  # noqa: E731
-        if qs < qe:  # e.g. 01:00-06:00
-            return (at(day, qs), at(day, qe)) if qs <= t < qe else None
-        if t >= qs:  # e.g. 23:00-07:00, before midnight
-            return at(day, qs), at(day + timedelta(days=1), qe)
-        if t < qe:  # after midnight
-            return at(day - timedelta(days=1), qs), at(day, qe)
-        return None
+        return quiet_period_at(self.cfg.quiet_hours, self.tz, dt)
 
     def in_quiet(self, dt: datetime) -> bool:
         return self.quiet_period(dt) is not None
+
+    def finish(self, notes: list, now: datetime) -> list:
+        for note in notes:
+            if isinstance(note, Notify):
+                apply_quiet(note, self.cfg.quiet_hours, self.tz, now)
+        return notes
+
+    @property
+    def trusted(self) -> bool:
+        """True when session data from the charge.id login can be relied on this check."""
+        return bool(self.cfg.chargelab_login) and self.session_lookup_ok
 
     # ---- session bookkeeping
     def deadline(self, rec: dict) -> datetime | None:
@@ -456,24 +491,29 @@ class Engine:
             "estimated": estimated,
             "late": late,
             "seen_at": iso(now),
+            "last_busy_at": iso(now),
+            "free_seen_at": None,
             "sent": [],
             "last_nag": None,
             "last_sms": None,
             "energy": None,
+            "energy_known": True,
             "energy_mark": None,
             "energy_mark_at": None,
             "charging_seen_at": None,
             "ever_charged": False,
             "last_cost": None,
             "stop_requested_at": None,
-            "cost_at_stop": None,
+            "stop_readings": [],
             "stop_effective": None,
             "stop_failed": False,
         }
 
     def _track_energy(self, rec: dict, now: datetime, s: SessionInfo) -> None:
         if s.energy_kwh is None:
+            rec["energy_known"] = False  # unknown is not the same as "not charging"
             return
+        rec["energy_known"] = True
         rec["energy"] = s.energy_kwh
         mark = rec.get("energy_mark")
         if mark is None:
@@ -488,7 +528,9 @@ class Engine:
             rec["energy_mark"], rec["energy_mark_at"] = s.energy_kwh, iso(now)
 
     def charging_state(self, rec: dict, now: datetime) -> str | None:
-        """'charging', 'idle', or None when there isn't enough data yet."""
+        """'charging', 'idle', or None when there isn't enough data."""
+        if not rec.get("energy_known", True):
+            return None
         mark_at = from_iso(rec.get("energy_mark_at"))
         if mark_at is None:
             return None
@@ -503,33 +545,67 @@ class Engine:
 
     # ---- main entry point
     def tick(self, now: datetime, port_status: str | None, session: SessionInfo | None) -> list:
+        return self.finish(self._tick(now, port_status, session), now)
+
+    def _tick(self, now: datetime, port_status: str | None, session: SessionInfo | None) -> list:
         state = self.state
         out: list = []
         rec = state.get("session")
         busy = port_status in SESSION_PORT_STATUSES
         free = port_status in FREE_PORT_STATUSES
         active = session is not None and session.active
-
-        if free and not active:
-            if rec:
-                out.append(self._summary(now, rec))
-            state["session"] = None
+        state["last_tick"] = iso(now)
+        if free:
             state["last_seen_available"] = iso(now)
-            state["last_tick"] = iso(now)
-            return out
 
-        if not busy and not active and not rec:
-            state["last_tick"] = iso(now)
-            return out  # charger offline / unknown status and nothing to track
+        if rec is not None:
+            paused_done = rec.get("stop_effective") is True
+            if self.trusted and rec.get("id") and not active:
+                # The charge.id session itself says it's over.
+                if rec.get("stop_requested_at") and rec.get("stop_effective") is None:
+                    pass  # auto-stop verification below will settle it
+                elif paused_done:
+                    if free:
+                        state["session"] = None  # already confirmed; nothing more to say
+                    return out
+                else:
+                    state["session"] = None
+                    return out + [self._summary(now, rec)]
+            elif free and not active:
+                if paused_done or self.trusted:
+                    state["session"] = None
+                    return out if paused_done else out + [self._summary(now, rec)]
+                # Basic mode: wait for a second "available" reading so one glitch can't
+                # end the session and restart the 5-hour clock.
+                if rec.get("free_seen_at"):
+                    state["session"] = None
+                    return out + [self._summary(now, rec)]
+                rec["free_seen_at"] = iso(now)
+                return out
 
-        if rec and session and rec.get("id") and session.id != rec["id"]:
-            rec = None  # a different session than the one we were tracking
+        if rec is not None and (busy or active):
+            rec["free_seen_at"] = None
+
         if rec is None:
+            # Trusted login data: only an active charge.id session starts tracking (the port
+            # can stay "in use" after a stopped session while the cable is still in).
+            starts = active if self.trusted else (busy or active)
+            if not starts:
+                return out
             rec = self._new_record(now, session)
             state["session"] = rec
-        elif session and not rec.get("id"):
-            rec.update(id=session.id, start=iso(session.start), estimated=False, late=False)
+        elif session and active and rec.get("id") and session.id != rec["id"]:
+            rec = self._new_record(now, session)  # a different session than the one we tracked
+            state["session"] = rec
+        elif session and active and not rec.get("id"):
+            if abs(session.start - from_iso(rec["start"])) <= timedelta(minutes=45):
+                rec.update(id=session.id, start=iso(session.start), estimated=False, late=False)
+            else:  # the estimate belonged to an earlier session
+                rec = self._new_record(now, session)
+                state["session"] = rec
 
+        if busy or active:
+            rec["last_busy_at"] = iso(now)
         if session:
             self._track_energy(rec, now, session)
             if session.cost is not None:
@@ -543,7 +619,6 @@ class Engine:
             note = self._pick_reminder(now, rec, session)
             if note:
                 out.append(note)
-        state["last_tick"] = iso(now)
         return out
 
     # ---- reminders
@@ -583,19 +658,30 @@ class Engine:
         if due:
             best = max(due, key=_rank)
             rec["sent"].extend(k for k in due if k not in rec["sent"])
-            return self._compose(now, rec, best, D, cstate, also=due)
+            note = self._compose(now, rec, best, D, cstate, also=due)
+            note.marks = tuple(due)
+            return note
 
-        # Recurring nag once the window has closed (never during quiet hours).
+        # Recurring nag once the window has closed: never during quiet hours, backing off
+        # after the first hour, and giving up after a day (the charger may simply never
+        # report "available" again).
         if D is not None and now >= D and not self.in_quiet(now):
+            over = now - D
+            every = None
+            for limit, minutes in NAG_BACKOFF:
+                if over < limit:
+                    every = minutes or self.cfg.nag_every
+                    break
+            if every is None:
+                return None
             last = from_iso(rec.get("last_nag"))
-            if last is None or now - last >= timedelta(minutes=self.cfg.nag_every, seconds=-30):
+            if last is None or now - last >= timedelta(minutes=every, seconds=-30):
                 return self._compose(now, rec, "over", D, cstate, also=["over"])
         return None
 
     def _compose(self, now, rec, kind, D, cstate, also) -> Notify:
         """Short alerts: the title says what matters, the body adds one line."""
         approx = bool(rec.get("estimated"))
-        quiet = self.in_quiet(now)
         energy, cost = rec.get("energy"), rec.get("last_cost")
         url = self.url_for(rec)
         until = self.clock(D, approx) if D is not None else ""
@@ -646,14 +732,16 @@ class Engine:
         note.sms = self._wants_sms(now, rec, kind, D, cstate)
         if note.sms:
             rec["last_sms"] = iso(now)
-        if quiet:
-            note.priority = min(note.priority, 2)
         return note
 
     def _wants_sms(self, now, rec, kind, D, cstate) -> bool:
-        if not self.cfg.has_sms or self.in_quiet(now):
+        if not self.cfg.has_sms:
             return False
-        if kind in {"bedtime", "deadline"}:
+        if kind == "bedtime":
+            return True
+        if self.in_quiet(now):
+            return False
+        if kind == "deadline":
             return True
         if kind.startswith("before-"):
             return D is not None and D - now <= timedelta(minutes=self.cfg.sms_from_minutes_before + 1)
@@ -668,12 +756,14 @@ class Engine:
         start = from_iso(rec["start"])
         D = self.deadline(rec)
         approx = bool(rec.get("estimated"))
-        end = now
+        # The last check that still saw the car plugged in: the unplug happened after it,
+        # but a late check shouldn't invent fees.
+        end = from_iso(rec.get("last_busy_at")) or now
         stopped_at = from_iso(rec.get("stop_requested_at"))
         if stopped_at and rec.get("stop_effective") is not False:
-            end = stopped_at
+            end = min(end, stopped_at)
         over = end - D if D is not None and end > D else timedelta(0)
-        parts = [f"{'~' if approx else ''}{fmt_dur(now - start)}"]
+        parts = [f"~{fmt_dur(end - start)}" if approx or end < now - timedelta(minutes=6) else fmt_dur(end - start)]
         if rec.get("energy") is not None:
             parts.append(f"{rec['energy']:.1f} kWh")
         if rec.get("last_cost") is not None:
@@ -694,9 +784,10 @@ class Engine:
         D = self.deadline(rec)
         if D is None or now < D - timedelta(minutes=self.cfg.auto_stop_lead):
             return None
-        # Only stop once the car has stopped drawing power: while it's still charging, the
-        # hourly rate buys real energy.
-        if self.charging_state(rec, now) != "idle":
+        # Only stop a car that has charged and has since stopped drawing power. A car that
+        # hasn't charged yet may be waiting on its own schedule; one still charging is
+        # buying real energy with the hourly rate.
+        if not rec.get("ever_charged") or self.charging_state(rec, now) != "idle":
             return None
         return StopSession(session.id)
 
@@ -704,40 +795,60 @@ class Engine:
         rec = self.state.get("session")
         if rec is None:
             return []
-        D = self.deadline(rec)
         if ok:
             rec["stop_requested_at"] = iso(now)
-            rec["cost_at_stop"] = session.cost if session and session.cost is not None else rec.get("last_cost")
-            msg = f"Charging was done. Confirming billing stopped within {STOP_CONFIRM_MINUTES} min."
-            return [Notify("stopped", "🛑 Session stopped", msg, 3, ("octagonal_sign",), url=self.url_for(rec))]
+            rec["stop_readings"] = []
+            msg = "Charging was done. Checking that billing stopped."
+            return self.finish([Notify("stopped", "🛑 Session stopped", msg, 3, ("octagonal_sign",), url=self.url_for(rec))], now)
         rec["stop_failed"] = True
         msg = f"Unplug to avoid {self.rate}. ({error or 'unknown error'})"
-        return [Notify("stop_failed", "⚠️ Couldn't stop the session", msg, 4, ("warning",), self.cfg.has_sms, self.url_for(rec))]
+        note = Notify("stop_failed", "⚠️ Couldn't stop the session", msg, 4, ("warning",), self.cfg.has_sms, self.url_for(rec))
+        return self.finish([note], now)
 
     def _check_stop_effect(self, now, rec, session) -> list[Notify]:
+        """After an auto-stop, decide whether billing really ended.
+
+        - The session is gone or no longer CHARGING (it completed): billing for it is over.
+        - It's still an open session (charge.id can keep the session, and its plugged-in
+          billing, running until the cable comes out): watch the cost once the 5-hour
+          switch has passed; two readings rising by 10 cents or more = still billing.
+        - No answer either way 20 minutes after billing would have started: say so and
+          go back to normal reminders."""
         at = from_iso(rec.get("stop_requested_at"))
         if not at or rec.get("stop_effective") is not None:
             return []
-        if session is None:
-            if not self.session_lookup_ok:
-                return []  # couldn't look it up this time; decide on a later check
-            rec["stop_effective"] = True  # the session is gone, so billing is over
-            return [self._stop_confirmed(rec, None)]
-        base = rec.get("cost_at_stop")
-        if session.cost is not None and base is not None and session.cost > base + 0.04:
-            rec["stop_effective"] = False
-            self.state["auto_stop_disabled"] = True
-            msg = f"Unplug to end the {self.rate}. Auto-stop is now off."
-            return [Notify("stop_ineffective", "⚠️ Stop didn't end billing", msg, 5, ("warning",), self.cfg.has_sms, self.url_for(rec))]
-        if now - at >= timedelta(minutes=STOP_CONFIRM_MINUTES):
-            rec["stop_effective"] = True
-            return [self._stop_confirmed(rec, session.cost)]
+        D = self.deadline(rec) or at
+        if session is None and self.session_lookup_ok:
+            return self._stop_settled(rec, True)
+        if session is not None and not session.active:
+            return self._stop_settled(rec, True)
+        if session is not None and session.cost is not None and now >= D:
+            readings = rec.setdefault("stop_readings", [])
+            readings.append(session.cost)
+            if len(readings) >= 2 and readings[-1] - readings[0] >= 0.10:
+                return self._stop_settled(rec, False)
+        if now >= max(at, D) + timedelta(minutes=STOP_CONFIRM_MINUTES + 5):
+            rec["stop_effective"] = False  # back to reminders, but don't blame auto-stop
+            note = Notify(
+                "stop_unverified",
+                "⚠️ Couldn't confirm billing stopped",
+                "Unplug to be safe.",
+                4,
+                ("warning",),
+                url=self.url_for(rec),
+            )
+            return [note]
         return []
 
-    def _stop_confirmed(self, rec, cost) -> Notify:
-        cost = cost if cost is not None else rec.get("cost_at_stop")
-        msg = (f"Total {self.money(cost)}. " if cost is not None else "") + "Unplug whenever."
-        return Notify("stop_confirmed", "✅ Billing stopped", msg, 2, ("white_check_mark",), url=self.url_for(rec))
+    def _stop_settled(self, rec, ended: bool) -> list[Notify]:
+        rec["stop_effective"] = ended
+        if ended:
+            cost = rec.get("last_cost")
+            msg = (f"Total {self.money(cost)}. " if cost is not None else "") + "Unplug whenever."
+            return [Notify("stop_confirmed", "✅ Billing stopped", msg, 2, ("white_check_mark",), url=self.url_for(rec))]
+        self.state["auto_stop_disabled"] = True
+        msg = f"Unplug to end the {self.rate}. Auto-stop is now off."
+        return [Notify("stop_ineffective", "⚠️ Stop didn't end billing", msg, 5, ("warning",), self.cfg.has_sms, self.url_for(rec))]
 
 
 # --------------------------------------------------------------------------- network
@@ -757,8 +868,12 @@ class Http:
                     return resp.status, resp.read()
             except urllib.error.HTTPError as err:
                 data = err.read() or b""
-                if err.code >= 500 and attempt < self.retries:
-                    _time.sleep(2 * (attempt + 1))
+                if (err.code >= 500 or err.code == 429) and attempt < self.retries:
+                    try:
+                        wait = min(10.0, float(err.headers.get("Retry-After") or 0))
+                    except (TypeError, ValueError):
+                        wait = 0.0
+                    _time.sleep(max(wait, 2 * (attempt + 1)))
                     continue
                 return err.code, data
             except (urllib.error.URLError, TimeoutError, OSError) as err:
@@ -915,6 +1030,8 @@ class CognitoAuth:
         for refresh_token in dict.fromkeys(candidates):  # newest first, no duplicates
             try:
                 result = self._refresh(refresh_token)
+            except AuthUnavailable:
+                raise  # can't tell anything about the token; try again next check
             except AuthError as err:
                 last_error = err
                 continue
@@ -959,14 +1076,17 @@ class CognitoAuth:
         try:
             status, data = self.http.request("POST", url, headers, json.dumps(body).encode(), label="login refresh")
         except ApiError as err:
-            raise AuthError(str(err)) from None
+            raise AuthUnavailable(str(err)) from None
         try:
             parsed = json.loads(data or b"{}")
         except ValueError:
             parsed = {}
         if status != 200:
             kind = str(parsed.get("__type", "")).split("#")[-1]
-            raise AuthError(f"{kind or 'HTTP ' + str(status)}: {parsed.get('message', '')}".strip(": "))
+            text = f"{kind or 'HTTP ' + str(status)}: {parsed.get('message', '')}".strip(": ")
+            if status >= 500 or status == 429:
+                raise AuthUnavailable(text)
+            raise AuthError(text)
         return parsed.get("AuthenticationResult") or {}
 
 
@@ -987,7 +1107,8 @@ class Notifier:
             payload["actions"] = [{"action": "view", "label": "Open charger", "url": note.url, "clear": True}]
         return payload
 
-    def send(self, note: Notify) -> None:
+    def send(self, note: Notify) -> bool:
+        """True if the alert reached at least one channel (or there's no channel to try)."""
         delivered = False
         if self.cfg.has_ntfy:
             headers = {"Content-Type": "application/json"}
@@ -1006,8 +1127,10 @@ class Notifier:
             delivered = self.send_sms(f"{note.title}\n{note.message}") or delivered
         if not (self.cfg.has_ntfy or self.cfg.has_sms):
             self.log(f"[{note.kind}] {note.title}: {note.message}", detail=True)
-        elif delivered:
+            return True
+        if delivered:
             self.log(f"sent {note.kind}", detail=True)
+        return delivered
 
     def send_sms(self, text: str) -> bool:
         text = sms_safe(text)
@@ -1029,25 +1152,45 @@ class Notifier:
 # --------------------------------------------------------------------------- state
 
 
-def load_state(path: str) -> dict:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict) and data.get("version") == 1:
-            return data
-    except FileNotFoundError:
-        pass
-    except (ValueError, OSError):
-        pass  # unreadable state: start fresh rather than crash
+def state_key(cfg: Config) -> str | None:
+    """Key material for sealing the state file: the ntfy topic is a high-entropy secret
+    that never rotates. Without one (local testing), the state stays plain JSON."""
+    return f"{cfg.charger_name}\n{cfg.ntfy_topic}" if cfg.ntfy_topic else None
+
+
+def _fresh_state() -> dict:
     return {"version": 1, "session": None, "last_seen_available": None}
 
 
-def save_state(path: str, state: dict) -> None:
+def load_state(path: str, key: str | None = None) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError, OSError):
+        return _fresh_state()  # missing or unreadable: start fresh rather than crash
+    if isinstance(data, dict) and data.get("version") == 2:
+        text = TokenVault("state\n" + key).open(str(data.get("sealed", ""))) if key else None
+        try:
+            data = json.loads(text) if text else None
+        except ValueError:
+            data = None
+    if isinstance(data, dict) and data.get("version") == 1:
+        return data
+    return _fresh_state()
+
+
+def save_state(path: str, state: dict, key: str | None = None) -> None:
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
+    if key:
+        text = json.dumps(state, sort_keys=True, separators=(",", ":"))
+        text += " " * (-len(text) % STATE_PAD)  # pad to a fixed size bucket
+        payload = json.dumps({"version": 2, "sealed": TokenVault("state\n" + key).seal(text)})
+    else:
+        payload = json.dumps(state, indent=1, sort_keys=True)
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=1, sort_keys=True)
+        fh.write(payload)
     os.replace(tmp, path)
 
 
@@ -1101,87 +1244,58 @@ def find_my_session(cl: ChargeLab, token: str, charger: dict, port: dict, state:
     return None
 
 
-def _note_failure(state: dict, now: datetime, err: Exception, notifier: Notifier, log) -> None:
+def _note_failure(state: dict, now: datetime, err: Exception, send, log) -> None:
     log(f"error: {err}")
     first = from_iso(state.get("failing_since")) or now
     state["failing_since"] = iso(first)
     warned = from_iso(state.get("failure_warned_at"))
     if now - first >= timedelta(minutes=30) and (warned is None or now - warned >= timedelta(hours=12)):
         state["failure_warned_at"] = iso(now)
-        notifier.send(
-            Notify(
-                "bot_error",
-                "⚠️ chargebot can't reach the charger",
-                f"Reminders paused. ({err})",
-                4,
-                ("warning",),
-            )
-        )
+        send(Notify("bot_error", "⚠️ chargebot can't reach the charger", f"Keeping time-based reminders going. ({err})", 4, ("warning",)))
 
 
-def _note_auth_problem(state: dict, now: datetime, err: Exception, notifier: Notifier, log) -> None:
+def _note_auth_problem(state: dict, now: datetime, err: Exception, send, log) -> None:
+    """Warn about the login only when it has failed for 15 minutes straight: one bad
+    answer shouldn't send you off to redo the login."""
     log(f"login problem: {err}")
+    first = from_iso(state.get("auth_failing_since")) or now
+    state["auth_failing_since"] = iso(first)
     warned = from_iso(state.get("auth_warned_at"))
-    if warned is None or now - warned >= timedelta(hours=24):
+    if now - first >= timedelta(minutes=15) and (warned is None or now - warned >= timedelta(hours=24)):
         state["auth_warned_at"] = iso(now)
-        notifier.send(
-            Notify(
-                "auth_error",
-                "⚠️ charge.id login expired",
-                f"Basic reminders until you redo the login step. ({err})",
-                3,
-                ("key",),
-            )
-        )
+        send(Notify("auth_error", "⚠️ charge.id login expired", f"Basic reminders until you redo the login step. ({err})", 3, ("key",)))
 
 
-def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: datetime | None = None, notifier=None) -> int:
-    log = make_logger(cfg)
-    http = http or Http()
-    now = now or datetime.now(timezone.utc)
-    notifier = notifier or Notifier(cfg, http, log)
-    state = load_state(state_path)
-    cl = ChargeLab(http, cfg.api_base)
+def _note_crash(state: dict, now: datetime, err: Exception, send) -> None:
+    warned = from_iso(state.get("crash_warned_at"))
+    if warned is None or now - warned >= timedelta(hours=6):
+        state["crash_warned_at"] = iso(now)
+        send(Notify("bot_error", "⚠️ chargebot hit an error", f"{type(err).__name__}: {err}"[:300], 4, ("warning",)))
 
-    try:
-        charger = cl.charger(cfg.charger_name)
-    except ApiError as err:
-        _note_failure(state, now, err, notifier, log)
-        save_state(state_path, state)
-        return 0
-    state.pop("failing_since", None)
 
-    try:
-        port = select_port(charger, cfg.port_id)
-        tz = ZoneInfo(cfg.timezone or (charger.get("location") or {}).get("timeZone") or "UTC")
-    except (ConfigError, ValueError, KeyError) as err:
-        log(f"config error: {err}")
-        save_state(state_path, state)
-        return 2
-    pricing = parse_pricing(charger, cfg)
+def _snapshot(state: dict) -> dict | None:
+    rec = state.get("session")
+    if not rec:
+        return None
+    return {"start": rec.get("start"), "sent": list(rec.get("sent", [])), "last_nag": rec.get("last_nag"), "last_sms": rec.get("last_sms")}
 
-    session = None
-    token = None
-    lookup_ok = True
-    if cfg.chargelab_login:
-        try:
-            auth_store = state.setdefault("auth", {})
-            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, auth_store).access_token()
-            session = find_my_session(cl, token, charger, port, state)
-            state.pop("auth_warned_at", None)
-        except AuthError as err:
-            lookup_ok = False
-            _note_auth_problem(state, now, err, notifier, log)
-        except ApiError as err:
-            lookup_ok = False
-            if err.status in (401, 403):
-                _note_auth_problem(state, now, err, notifier, log)
-            else:
-                log(f"session lookup failed: {err}")
 
-    engine = Engine(cfg, state, pricing, tz, charger_page_url(cfg))
-    engine.session_lookup_ok = lookup_ok
-    for action in engine.tick(now, port.get("status"), session):
+def _undo_reminder(state: dict, note: Notify, snap: dict | None) -> None:
+    """A reminder that didn't reach the phone is retried on the next check."""
+    rec = state.get("session")
+    if not rec:
+        return
+    rec["sent"] = [k for k in rec.get("sent", []) if k not in note.marks]
+    same = snap is not None and snap.get("start") == rec.get("start")
+    rec["last_nag"] = snap["last_nag"] if same else None
+    rec["last_sms"] = snap["last_sms"] if same else None
+
+
+REMINDER_KINDS = ("start", "done", "bedtime", "deadline", "over")
+
+
+def _deliver(engine: Engine, actions: list, snap, notifier: Notifier, cl: ChargeLab, token, session, now, log) -> None:
+    for action in actions:
         if isinstance(action, StopSession):
             try:
                 cl.stop(action.session_id, token)
@@ -1190,10 +1304,99 @@ def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: dateti
                 notes = engine.after_stop(now, session, ok=False, error=str(err))
             for note in notes:
                 notifier.send(note)
-        else:
-            notifier.send(action)
+            continue
+        delivered = notifier.send(action)
+        if not delivered and (action.kind in REMINDER_KINDS or action.kind.startswith("before-")):
+            _undo_reminder(engine.state, action, snap)
+
+
+def run_tick(cfg: Config, state_path: str, http: Http | None = None, now: datetime | None = None, notifier=None) -> int:
+    log = make_logger(cfg)
+    http = http or Http()
+    now = now or datetime.now(timezone.utc)
+    notifier = notifier or Notifier(cfg, http, log)
+    key = state_key(cfg)
+    state = load_state(state_path, key)
+
+    def send(note: Notify) -> bool:
+        try:
+            tz = ZoneInfo(state.get("tz") or cfg.timezone or "UTC")
+        except (ValueError, KeyError):
+            tz = ZoneInfo("UTC")
+        return notifier.send(apply_quiet(note, cfg.quiet_hours, tz, now))
+
+    try:
+        return _run_tick(cfg, state, state_path, key, http, now, notifier, send, log)
+    except Exception as err:  # never fail silently: tell the phone, keep the state
+        log(f"unexpected error: {type(err).__name__}")
+        try:
+            _note_crash(state, now, err, send)
+        except Exception:
+            pass
+        return 0
+    finally:
+        save_state(state_path, state, key)
+
+
+def _run_tick(cfg, state, state_path, key, http, now, notifier, send, log) -> int:
+    cl = ChargeLab(http, cfg.api_base)
+    try:
+        charger = cl.charger(cfg.charger_name)
+    except ApiError as err:
+        _note_failure(state, now, err, send, log)
+        # Keep the clock-based reminders going from what the last good check saw.
+        if state.get("session") and state.get("pricing") and state.get("tz"):
+            engine = Engine(cfg, state, Pricing(**state["pricing"]), ZoneInfo(state["tz"]), charger_page_url(cfg))
+            engine.session_lookup_ok = False
+            snap = _snapshot(state)
+            _deliver(engine, engine.tick(now, None, None), snap, notifier, cl, None, None, now, log)
+        return 0
+    state.pop("failing_since", None)
+
+    try:
+        port = select_port(charger, cfg.port_id)
+        tz = ZoneInfo(cfg.timezone or (charger.get("location") or {}).get("timeZone") or "UTC")
+    except (ConfigError, ValueError, KeyError) as err:
+        log(f"config error: {err}")
+        return 2
+    pricing = parse_pricing(charger, cfg)
+    state["tz"], state["pricing"] = tz.key, asdict(pricing)
+
+    session = None
+    token = None
+    lookup_ok = True
+    if cfg.chargelab_login:
+        auth_store = state.setdefault("auth", {})
+        try:
+            token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, auth_store).access_token()
+            save_state(state_path, state, key)  # a rotated login must survive anything that follows
+            try:
+                session = find_my_session(cl, token, charger, port, state)
+            except (KeyError, ValueError, TypeError) as err:
+                lookup_ok = False
+                log(f"session data unreadable ({type(err).__name__}); using basic mode this check")
+            state.pop("auth_failing_since", None)
+            state.pop("auth_warned_at", None)
+        except AuthUnavailable as err:
+            lookup_ok = False
+            log(f"login service unreachable: {err}")
+        except AuthError as err:
+            lookup_ok = False
+            _note_auth_problem(state, now, err, send, log)
+        except ApiError as err:
+            lookup_ok = False
+            if err.status == 401:
+                auth_store.pop("access", None)
+                auth_store.pop("access_expires", None)
+                _note_auth_problem(state, now, err, send, log)
+            else:
+                log(f"session lookup failed: {err}")
+
+    engine = Engine(cfg, state, pricing, tz, charger_page_url(cfg))
+    engine.session_lookup_ok = lookup_ok
+    snap = _snapshot(state)
+    _deliver(engine, engine.tick(now, port.get("status"), session), snap, notifier, cl, token, session, now, log)
     log(f"port={port.get('status')} session={'yes' if state.get('session') else 'no'}", detail=True)
-    save_state(state_path, state)
     log("ok")
     return 0
 
@@ -1232,10 +1435,10 @@ def run_check(cfg: Config, http: Http | None = None, state_path: str | None = No
 
     if cfg.chargelab_login:
         try:
-            state = load_state(state_path) if state_path else {}
+            state = load_state(state_path, state_key(cfg)) if state_path else {}
             token = CognitoAuth(http, cfg.chargelab_login, cfg.cognito_client_id, cfg.cognito_region, state.setdefault("auth", {})).access_token()
             if state_path:
-                save_state(state_path, state)
+                save_state(state_path, state, state_key(cfg))
             found = find_my_session(cl, token, charger, port, {}) if charger else None
             lines.append(
                 "✅ charge.id login works"
@@ -1244,7 +1447,8 @@ def run_check(cfg: Config, http: Http | None = None, state_path: str | None = No
         except (AuthError, ApiError) as err:
             ok = False
             lines.append(f"❌ charge.id login failed: {err}")
-        lines.append(f"Auto-stop: {'on' if cfg.auto_stop else 'off'}.")
+        paused = state_path and load_state(state_path, state_key(cfg)).get("auto_stop_disabled")
+        lines.append("Auto-stop: " + ("off" if not cfg.auto_stop else "paused (Stop didn't end billing)" if paused else "on") + ".")
     else:
         lines.append("charge.id login: not set (basic mode; times are estimated from the charger's status).")
 
@@ -1290,6 +1494,8 @@ def load_env_file(path: str) -> None:
             key, value = key.strip(), value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
                 value = value[1:-1]
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
             os.environ.setdefault(key, value)
 
 

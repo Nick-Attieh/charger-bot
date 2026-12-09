@@ -20,13 +20,13 @@ chargebot watches the charger and reminds me before that happens.
 | Every 10 min after that | 💸 "40m over · ~$2.00" |
 | You unplug | 🔓 "Session ended · no fees", with time, energy and cost |
 
-It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. Nothing pings you during quiet hours (midnight–8 AM by default), except silently.
+It reads the rules from the charger's own pricing, so if the building changes them, the reminders follow. During quiet hours (midnight–8 AM by default) every alert arrives silently and no texts go out. The one exception is the bedtime warning, which exists to be heard.
 
 **Optional extras:**
 - **SMS** through Twilio for the urgent reminders.
-- **charge.id login.** Uses the exact session start time instead of an estimate, tells you when charging is done, shows real costs, and can **stop the session for you** once charging is done and the window is about to close (`AUTO_STOP`). Afterwards it watches the bill. If the meter keeps running anyway (some chargers bill until you physically unplug), it tells you and turns auto-stop off.
+- **charge.id login.** Uses the exact session start time instead of an estimate, tells you when charging is done, and shows real costs. It can also **stop the session for you** (`AUTO_STOP`, off by default, experimental); see below before turning it on.
 
-It works with chargers on ChargeLab-powered networks (charge.id, EVStart and other brands). It's built for a charger only you use, like one in your assigned spot.
+It works with chargers on ChargeLab-powered networks (charge.id and other brands). It's built for a charger only you use, like one in your assigned spot.
 
 ## Setup (about 10 minutes, free)
 
@@ -48,16 +48,29 @@ These are secrets rather than code because this repository is public, and your c
 
 ### 3. Turn it on
 
-1. Make the repository public: **Settings → General → Danger Zone → Change visibility**. GitHub Actions minutes are free and unlimited on public repos, and checking every 5 minutes would use up a private repo's allowance in days. Your charger name and keys stay hidden in Secrets. The workflow skips itself while the repo is private.
+1. Make the repository public: **Settings → General → Danger Zone → Change visibility**. GitHub Actions minutes are free and unlimited on public repos, and checking every 5 minutes would use up a private repo's allowance in days. Your charger name and keys stay hidden in Secrets. Manual and timer-triggered runs skip themselves while the repo is private.
 2. Go to **Actions → Charger bot → Run workflow**, pick **check**, and run it. Your phone gets a setup report showing the charger it found and the pricing rule it read.
 3. Run it once more with **test** to confirm notifications arrive.
+4. While you're in Settings: **Actions → General → "Require approval for all external contributors"**. Nobody else should be able to run workflows in your repo.
 
-That's it. It checks every 5 minutes from now on.
+### 4. Start the 5-minute timer
+
+GitHub's built-in schedule is best-effort: new schedules can take hours to start, and runs can lag or be skipped. So a free outside timer tells GitHub "run now" every 5 minutes instead. Runs started that way begin within seconds.
+
+1. **A token that can only start this bot.** Go to **github.com/settings/personal-access-tokens/new**. Name it `chargebot trigger`, pick the longest expiration, choose **Only select repositories** and pick this repo, then under **Permissions** set **Actions** to **Read and write**. Generate it and copy it.
+2. **A job at [cron-job.org](https://cron-job.org)** (free account), every 5 minutes:
+   - **URL:** `https://api.github.com/repos/OWNER/REPO/actions/workflows/charger-bot.yml/dispatches`
+   - **Method:** `POST`
+   - **Headers:** `Authorization: Bearer YOUR_TOKEN`, `Accept: application/vnd.github+json`, `Content-Type: application/json`, `X-GitHub-Api-Version: 2026-03-10`
+   - **Body:** `{"ref":"main","inputs":{"mode":"run"}}`. The `"mode":"run"` matters: without it, every run would send you a setup report.
+3. Use **Test run**. A success shows status 200, and a new run appears in your **Actions** tab.
+
+The token can only start or stop this one workflow, so even if it leaked, that's all it could do. The built-in schedule stays on as a backup. If you'd like it to fire too, edit the `cron` line in `.github/workflows/charger-bot.yml` once on github.com yourself: GitHub ties a schedule to whoever last edited it.
 
 ## Optional: SMS
 
 1. Create a [Twilio](https://www.twilio.com) account and buy a phone number (about US$1.15/month, plus about a cent per text).
-2. Add these secrets: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` (your Twilio number, e.g. `+15195550100`) and `SMS_TO` (your cell).
+2. Add these secrets: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` (your Twilio number, e.g. `+15555550100`) and `SMS_TO` (your cell).
 
 Texts go out for the 15-minute warning, the switch itself, the bedtime warning, and every 30 minutes while you're paying for nothing. Quiet hours still apply.
 
@@ -65,31 +78,36 @@ Texts go out for the 15-minute warning, the switch itself, the bedtime warning, 
 
 The charger's status is public, but your session details aren't, so this part needs your login. chargebot stores a long-lived login token, not your password.
 
-1. On a computer, log in at [charge.id](https://charge.id). It emails you a sign-in code; there's no password.
+1. On a computer, open a **private/incognito window** and log in at [charge.id](https://charge.id). It emails you a sign-in code; there's no password. A private window matters: the bot and that browser would otherwise share one login, and charge.id may cancel whichever one refreshes second.
 2. Make a bookmark and paste this as its URL:
 
    ```
    javascript:(()=>{const a={};document.cookie.split('; ').forEach(c=>{const i=c.indexOf('=');if(i>0){try{a[decodeURIComponent(c.slice(0,i))]=decodeURIComponent(c.slice(i+1))}catch(e){}}});try{Object.keys(localStorage).forEach(k=>{if(!(k in a))a[k]=localStorage.getItem(k)})}catch(e){}const k=Object.keys(a).find(k=>k.startsWith('CognitoIdentityServiceProvider.')&&k.endsWith('.refreshToken'));if(!k){alert('No charge.id login found. Log in on charge.id in this tab first.');return}const b=k.slice(0,-13);const v=JSON.stringify({refresh_token:a[k],device_key:a[b+'.deviceKey']||undefined});(navigator.clipboard?navigator.clipboard.writeText(v):Promise.reject()).then(()=>alert('Copied. Paste it into the CHARGELAB_LOGIN secret, then close this tab (do not log out).'),()=>prompt('Copy this into the CHARGELAB_LOGIN secret:',v))})()
    ```
 
-3. With the charge.id tab open, click the bookmark. It copies your login. Closing the tab is fine; just don't press **Log out** on charge.id, because that cancels the copied login.
+3. With the charge.id tab open, click the bookmark. It copies your login. Then **close the private window. Don't press Log out**, because that cancels the copied login. (In a private window you may need to allow bookmarks, or paste the bookmark's code into the address bar.)
 4. Paste it into a new secret named `CHARGELAB_LOGIN`.
-5. To let the bot stop sessions for you, add a **variable** (Variables tab, not Secrets) named `AUTO_STOP` with the value `true`.
-6. Run the workflow with **check**. The report says whether the login works.
+5. Run the workflow with **check**. The report says whether the login works.
 
 The login gives access to your charge.id account, so keep it in Secrets only. The bot reuses it for about an hour at a time, and if charge.id swaps in a new token, the bot saves that one encrypted with a key only your secret can unlock. If the login ever stops working (for example after you log out of charge.id), the bot tells you and falls back to basic reminders. Repeat steps 1–4 to refresh it.
 
-**How auto-stop decides:** it only stops a session when the car has drawn no power for 10 minutes and the free window closes within 5 minutes, or has already closed. While the car is still charging, the hourly rate is buying real energy, so it leaves it alone.
+### Auto-stop (experimental, off by default)
 
-After a stop it watches the bill. If the cost is still rising at the next check (about 5 minutes later), you get a warning and the reminders resume. If it stays flat for 15 minutes, you get "✅ Billing stopped".
+With `AUTO_STOP` set to `true` (Variables tab), the bot presses Stop on your charge.id session for you. Be aware of three things before you turn it on:
+
+- **It may not save anything.** charge.id's own app says that on plugged-in pricing "you will be charged until you unplug", so Stop may end the charging but not the bill.
+- **It only stops a car that has charged and then drawn no power for 10 minutes**, when the free window closes within 5 minutes or already has. A car still charging, or one that hasn't started yet (for example on a charging schedule), is left alone.
+- **After a stop, the car won't charge again** until you start a new session.
+
+After a stop the bot checks the session. If it completed, you get "✅ Billing stopped". If the session stays open and the cost keeps rising once plugged-in billing has started, you get "⚠️ Stop didn't end billing", auto-stop switches itself off, and the reminders resume. If it can't tell within 20 minutes of the switch, it says so and the reminders resume. Try it once during the day before trusting it overnight.
 
 ## Settings
 
-Put these under **Settings → Secrets and variables → Actions → Variables**. All are optional.
+Put these under **Settings → Secrets and variables → Actions → Variables**. All are optional. Variables appear in the public run logs; to keep one out of them (your quiet hours hint at your routine), add it as a **Secret** with the same name instead.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `QUIET_HOURS` | `00:00-08:00` | No sounds or texts in this window (`off` to disable) |
+| `QUIET_HOURS` | `00:00-08:00` | Silent alerts and no texts in this window, except the bedtime warning (`off` to disable) |
 | `REMIND_BEFORE` | `60,30,15` | Minutes before the switch to remind you |
 | `NAG_EVERY` | `10` | Minutes between "still plugged in" reminders |
 | `SMS_EVERY` | `30` | Minimum minutes between "still plugged in" texts |
@@ -98,12 +116,12 @@ Put these under **Settings → Secrets and variables → Actions → Variables**
 | `AUTO_STOP` | `false` | Stop the session for you (needs `CHARGELAB_LOGIN`) |
 | `WINDOW_MINUTES` / `OVER_RATE` | from the charger | Override the pricing rule if the charger doesn't publish it |
 | `CHARGER_PORT` | first port | For chargers with more than one plug |
-| `TIMEZONE` | the charger's | e.g. `America/Toronto` |
+| `TIMEZONE` | the charger's | e.g. `America/New_York` |
 | `DEBUG` | `false` | Print details in the run logs. **The logs are public on a public repo.** |
 
 ## Run it on your own computer instead
 
-GitHub's 5-minute schedule is best-effort and sometimes runs late. For tighter timing, run it on anything that stays on (a Raspberry Pi, a Mac mini, an old laptop):
+For the tightest timing, or to avoid GitHub entirely, run it on anything that stays on (a Raspberry Pi, a Mac mini, an old laptop):
 
 ```bash
 cp config.example.env my.env      # fill in your values
@@ -115,15 +133,17 @@ It needs only Python 3.10+, with no packages to install.
 
 ## Good to know
 
-- **Basic mode estimates the start time.** Without the login, the bot sees when the charger flips from "available" to "in use" and assumes you plugged in at the earlier check. Reminders come a few minutes early rather than late. With the login, times are exact.
-- **GitHub turns off schedules after 60 days without activity** in a public repository. The bot re-enables its own schedule once a week to reset that clock. If GitHub ever pauses it anyway, it emails you first; click **Enable workflow** in the Actions tab.
+- **Basic mode estimates the start time.** Without the login, the bot sees when the charger flips from "available" to "in use" and assumes you plugged in at the earlier check, so reminders come early rather than late. If checks stop for more than 45 minutes, it can only start counting when it next sees the session, and it tells you so. With the login, times are exact.
+- **GitHub disables workflows after 60 days without activity** in a public repository, which would also stop the outside timer. The bot re-enables its own workflow once a week to reset that clock. If GitHub ever disables it anyway, click **Enable workflow** in the Actions tab.
+- **If the bot itself breaks** (the charger can't be reached for 30 minutes, the login stops working for 15, or an unexpected error), you get a notification. It never just goes quiet.
+- **GitHub Actions is meant for software projects.** A light check every 5 minutes is common practice, but if you'd rather not rely on it, run the bot on your own computer (above).
 - **charge.id has its own text alerts** (Profile → Notifications: "Upcoming idle fees", "Charging stopped, fees continue"…). They're worth turning on, but they key off idle fees, not the 5-hour switch, so they may stay silent when it matters.
 - **Unofficial.** The bot uses the same endpoints as the charge.id website, checking every few minutes. It isn't affiliated with ChargeLab or any charging network, and it could break if they change their site.
 
 ## Development
 
 ```bash
-python3 -m unittest -v      # 41 tests, no network needed
+python3 -m unittest -v      # 58 tests, no network needed
 ```
 
 `chargebot.py` is one file: config, pricing parser, a pure decision engine (`Engine.tick`) that's easy to test, and thin network clients for ChargeLab, ntfy, Twilio and the login refresh.
